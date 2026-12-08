@@ -323,7 +323,21 @@ object SpotifyPathfinderParser {
         return runCatching {
             val root = JsonParser.parseString(rawJson)
             val found = LinkedHashMap<String, Track>()
-            walkForTracks(root, found)
+            // Fast path for Spotify's live assistedCurationSearch (`data.searchV2.tracksV2.items[].item`)
+            val searchTracks = root.asJsonObject.obj("data")?.obj("searchV2")?.obj("tracksV2")?.arr("items")
+            if (searchTracks != null) {
+                for (el in searchTracks) {
+                    val item = el.asObjOrNull()?.obj("item") ?: continue
+                    val data = item.obj("data") ?: item
+                    val uri = data.str("uri") ?: item.str("uri") ?: item.str("_uri") ?: ""
+                    parsePathfinderTrackNode(uri, data)?.let { t ->
+                        found.putIfAbsent(t.spotifyId ?: t.id, t)
+                    }
+                }
+            }
+            if (found.isEmpty()) {
+                walkForTracks(root, found)
+            }
             found.values.toList()
         }.getOrDefault(emptyList())
     }

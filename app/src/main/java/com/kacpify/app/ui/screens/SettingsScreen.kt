@@ -116,6 +116,7 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val settings by settingsStore.settingsFlow.collectAsState(initial = KacpifySettings())
     val pendingSyncCount by repository.observePendingSpotifyLikeCount().collectAsState(initial = 0)
+    val syncState by repository.observeSpotifySyncState().collectAsState()
     val accent = LocalKacpifyAccent.current
     val bgColor = LocalKacpifyBackground.current
     val glassOn = LocalGlassEnabled.current
@@ -511,10 +512,11 @@ fun SettingsScreen(
                     HorizontalDivider(color = Color.White.copy(alpha = 0.09f))
                     SettingsActionRow(
                         title = "Sync Spotify playlists & Liked Songs",
-                        subtitle = if (pendingSyncCount > 0) {
-                            "$pendingSyncCount pending like change(s) queued — tap to sync immediately"
-                        } else {
-                            "Two-way real-time sync active • tap to pull latest playlists & Liked Songs now"
+                        subtitle = when {
+                            syncState.isSyncing -> "Syncing with Spotify right now..."
+                            pendingSyncCount > 0 -> "$pendingSyncCount pending like change(s) queued — tap to sync immediately"
+                            syncState.lastDiagnostic.isNotBlank() -> "${syncState.lastDiagnostic} • tap to sync now"
+                            else -> "Two-way real-time sync active • tap to pull latest playlists & Liked Songs now"
                         },
                         onClick = onSyncSpotify
                     )

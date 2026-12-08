@@ -97,6 +97,7 @@ fun HomeScreen(
     repository: MusicRepository,
     session: SpotifySession,
     currentPlayingTrackId: String?,
+    likedTracks: List<Track>,
     likedTrackIds: Set<String>,
     downloadedTrackIds: Set<String>,
     activeDownloads: Map<String, Float>,
@@ -150,15 +151,53 @@ fun HomeScreen(
         loadHome()
     }
 
-    val filteredSections = remember(sections, selectedChip) {
+    // Keep "From your Liked Songs" live-updated whenever Spotify <-> Kacpify syncs!
+    val liveSections = remember(sections, likedTracks) {
+        if (likedTracks.isEmpty()) {
+            sections.filterNot { it.title == "From your Liked Songs" }
+        } else {
+            val liveLikedSection = HomeSection(
+                title = "From your Liked Songs",
+                items = likedTracks.take(16).map { t ->
+                    BrowseItem(
+                        id = t.id,
+                        title = t.title,
+                        subtitle = t.artist,
+                        thumbnailUrl = t.thumbnailUrl,
+                        type = BrowseItemType.SONG,
+                        videoId = t.ytVideoId,
+                        artistId = t.artistId,
+                        albumId = t.albumId,
+                        durationMs = t.durationMs,
+                        isExplicit = t.isExplicit,
+                        spotifyId = t.spotifyId,
+                        isrc = t.isrc,
+                        musicVideoType = t.musicVideoType
+                    )
+                },
+                isTrackList = true
+            )
+            val idx = sections.indexOfFirst { it.title == "From your Liked Songs" }
+            if (idx >= 0) {
+                sections.toMutableList().apply { set(idx, liveLikedSection) }
+            } else if (sections.isNotEmpty()) {
+                val insertAt = if (sections.first().title == "Your playlists") 1 else 0
+                sections.toMutableList().apply { add(insertAt, liveLikedSection) }
+            } else {
+                listOf(liveLikedSection)
+            }
+        }
+    }
+
+    val filteredSections = remember(liveSections, selectedChip) {
         when (selectedChip) {
-            HomeChip.ALL, HomeChip.WRAPPED -> sections
-            HomeChip.MUSIC -> sections.filter { s ->
+            HomeChip.ALL, HomeChip.WRAPPED -> liveSections
+            HomeChip.MUSIC -> liveSections.filter { s ->
                 s.isTrackList || s.items.any {
                     it.type == BrowseItemType.SONG || it.type == BrowseItemType.ALBUM || it.type == BrowseItemType.ARTIST
                 }
             }
-            HomeChip.PLAYLISTS -> sections.filter { s ->
+            HomeChip.PLAYLISTS -> liveSections.filter { s ->
                 s.items.any { it.type == BrowseItemType.PLAYLIST }
             }
         }

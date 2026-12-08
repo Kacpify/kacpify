@@ -48,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -200,35 +201,48 @@ private const val JS_SPOTIFY_HARVESTER = """
     window.fetch = function(input, init) {
       var reqUrl = (typeof input === "string") ? input : (input && input.url ? input.url : "");
       var opName = "";
-      try {
-        var hdrs = init && init.headers;
-        if (hdrs) {
-          if (typeof hdrs.forEach === "function") {
-            hdrs.forEach(function(v, k) {
-              var kl = String(k).toLowerCase();
-              if (kl === "client-token") latestClientToken = String(v);
-              if (kl === "authorization" && String(v).indexOf("Bearer ") === 0) {
-                reportToken(String(v).substring(7).trim(), 0);
-              }
-            });
-          } else {
-            for (var k in hdrs) {
-              var kl = String(k).toLowerCase();
-              if (kl === "client-token") latestClientToken = String(hdrs[k]);
-              if (kl === "authorization" && String(hdrs[k]).indexOf("Bearer ") === 0) {
-                reportToken(String(hdrs[k]).substring(7).trim(), 0);
-              }
+      function inspectHeaders(hdrs) {
+        if (!hdrs) return;
+        if (typeof hdrs.forEach === "function") {
+          hdrs.forEach(function(v, k) {
+            var kl = String(k).toLowerCase();
+            if (kl === "client-token") latestClientToken = String(v);
+            if (kl === "authorization" && String(v).indexOf("Bearer ") === 0) {
+              reportToken(String(v).substring(7).trim(), 0);
+            }
+          });
+        } else {
+          for (var k in hdrs) {
+            var kl = String(k).toLowerCase();
+            if (kl === "client-token") latestClientToken = String(hdrs[k]);
+            if (kl === "authorization" && String(hdrs[k]).indexOf("Bearer ") === 0) {
+              reportToken(String(hdrs[k]).substring(7).trim(), 0);
             }
           }
         }
+      }
+      function inspectPathfinderBodyText(bodyText) {
+        try {
+          var bodyObj = JSON.parse(bodyText);
+          if (bodyObj && bodyObj.operationName) opName = String(bodyObj.operationName);
+          var h = bodyObj && bodyObj.extensions && bodyObj.extensions.persistedQuery && bodyObj.extensions.persistedQuery.sha256Hash;
+          if (opName && h && String(h).length === 64) {
+            try { window.KacpifyAuthBridge.onPathfinderHash(opName, String(h)); } catch (e2) {}
+          }
+        } catch (e4) {}
+      }
+      try {
+        if (input && typeof input === "object" && input.headers) inspectHeaders(input.headers);
+        if (init && init.headers) inspectHeaders(init.headers);
         if (reqUrl.indexOf("pathfinder") !== -1) {
           if (init && typeof init.body === "string") {
-            var bodyObj = JSON.parse(init.body);
-            if (bodyObj && bodyObj.operationName) opName = String(bodyObj.operationName);
-            var h = bodyObj && bodyObj.extensions && bodyObj.extensions.persistedQuery && bodyObj.extensions.persistedQuery.sha256Hash;
-            if (opName && h && String(h).length === 64) {
-              try { window.KacpifyAuthBridge.onPathfinderHash(opName, String(h)); } catch (e2) {}
-            }
+            inspectPathfinderBodyText(init.body);
+          } else if (input && typeof input === "object" && typeof input.clone === "function") {
+            try {
+              input.clone().text().then(function(bt) {
+                if (bt) inspectPathfinderBodyText(bt);
+              }).catch(function(){});
+            } catch (e5) {}
           }
           if (!opName && reqUrl.indexOf("operationName=") !== -1) {
             var m = reqUrl.match(/operationName=([^&]+)/);
@@ -358,6 +372,7 @@ private fun configureChromeLikeWebSettings(context: Context, settings: WebSettin
 }
 
 private class HarvestAccumulator(
+    private val fallbackSpDc: String = "",
     private val onProgress: (String) -> Unit = {},
     private val onReady: (CapturedSpotifyAuth) -> Unit
 ) {
@@ -381,19 +396,19 @@ private class HarvestAccumulator(
 
     fun recordToken(token: String, clientTok: String?, expMs: Long) {
         if (token.length < 30) return
-        val spDc = extractSpDcCookie()
+        val spDc = extractSpDcCookie().ifBlank { fallbackSpDc }
         if (spDc.isBlank()) return
 
         accessToken = token
         if (!clientTok.isNullOrBlank()) clientToken = clientTok
         if (expMs > 0L) expiresAtMs = expMs
 
-        // Give open.spotify.com/collection/tracks up to 8.5s to finish loading Liked Songs + Library
+        // Give open.spotify.com/collection/tracks up to 5s to finish capturing client-token + profile
         synchronized(this) {
             if (!scheduledFinish && !delivered.get()) {
                 scheduledFinish = true
                 notifyProgress()
-                mainHandler.postDelayed({ deliverNow() }, 6000L)
+                mainHandler.postDelayed({ deliverNow() }, 5000L)
             }
         }
         checkEarlyCompletion()
@@ -472,13 +487,14 @@ private class HarvestAccumulator(
 
     private fun checkEarlyCompletion() {
         val hasProfile = profile != null
-        if (accessToken.isNotBlank() && clientToken.isNotBlank() && hasProfile) {
-            mainHandler.postDelayed({ deliverNow() }, 600L)
+        val hasLiked = synchronized(likedTracksMap) { likedTracksMap.isNotEmpty() }
+        if (accessToken.isNotBlank() && (clientToken.isNotBlank() || hasLiked) && hasProfile) {
+            mainHandler.postDelayed({ deliverNow() }, 900L)
         }
     }
 
     private fun deliverNow() {
-        val spDc = extractSpDcCookie()
+        val spDc = extractSpDcCookie().ifBlank { fallbackSpDc }
         if (spDc.isBlank() || accessToken.isBlank()) return
         if (delivered.compareAndSet(false, true)) {
             CookieManager.getInstance().flush()
@@ -880,11 +896,25 @@ private fun SpDcCookieDialog(
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun SilentSpotifyTokenRefresher(
+    spDcCookie: String = "",
     onProgress: (String) -> Unit = {},
+    onTimeout: () -> Unit = {},
     onRefreshed: (CapturedSpotifyAuth) -> Unit
 ) {
-    val accumulator = remember { HarvestAccumulator(onProgress = onProgress, onReady = onRefreshed) }
+    val accumulator = remember(spDcCookie) {
+        HarvestAccumulator(
+            fallbackSpDc = spDcCookie,
+            onProgress = onProgress,
+            onReady = onRefreshed
+        )
+    }
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
+
+    // Safety timeout so token refresh never gets wedged open forever on flaky networks
+    LaunchedEffect(spDcCookie) {
+        kotlinx.coroutines.delay(15_000L)
+        onTimeout()
+    }
 
     // Immediately destroy Chromium WebView upon dispose so budget 3GB RAM phones never leak 120MB+ RAM
     DisposableEffect(Unit) {
@@ -921,7 +951,17 @@ fun SilentSpotifyTokenRefresher(
                 }
             },
             factory = { ctx ->
-                CookieManager.getInstance().setAcceptCookie(true)
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                // Re-inject saved sp_dc cookie in case Android/MIUI cleared WebView cookie store!
+                val cleanSpDc = spDcCookie.trim().removePrefix("sp_dc=").substringBefore(";").trim()
+                if (cleanSpDc.length >= 20) {
+                    cm.setCookie(
+                        "https://open.spotify.com",
+                        "sp_dc=$cleanSpDc; Domain=.spotify.com; Path=/; Secure; HttpOnly"
+                    )
+                    cm.flush()
+                }
                 WebView(ctx).apply {
                     webViewInstance = this
                     isFocusable = false

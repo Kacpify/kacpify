@@ -47,7 +47,14 @@ data class SpotifySyncState(
     val lastSyncedAtMs: Long = 0L,
     val lastAddedFromSpotify: Int = 0,
     val lastRemovedFromSpotify: Int = 0,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val lastDiagnostic: String = ""
+)
+
+data class FastSyncOutcome(
+    val totalLiked: Int,
+    val addedFromSpotify: Int,
+    val removedFromSpotify: Int
 )
 
 /**
@@ -289,7 +296,7 @@ class SpotifySyncEngine(
      * - If totalCount > 50 and fingerprint changed, fetches remaining pages & applies diff.
      * - If unchanged, performs ZERO extra network calls and ZERO DB writes!
      */
-    suspend fun syncLikedTracksFast(force: Boolean = false, minIntervalMs: Long = 10_000L): SpotifySyncSummary? =
+    suspend fun syncLikedTracksFast(force: Boolean = false, minIntervalMs: Long = 1_500L): FastSyncOutcome? =
         withContext(Dispatchers.IO) {
             val session = sessionStore.getCurrent()
             if (!session.isLoggedIn) return@withContext null
@@ -305,12 +312,37 @@ class SpotifySyncEngine(
                     flushPendingLikes()
 
                     // Step 2: Check first page (50 tracks)
-                    val firstPage = runCatching { pathfinder.fetchLibraryTracksPage(offset = 0, limit = 50) }.getOrNull()
+                    var authExpired = false
+                    val firstPage = try {
+                        pathfinder.fetchLibraryTracksPage(offset = 0, limit = 50)
+                    } catch (_: SpotifyUnauthorizedException) {
+                        authExpired = true
+                        null
+                    } catch (_: Throwable) {
+                        null
+                    }
+
+                    if (authExpired) {
+                        // Reset throttle so the instant SilentSpotifyTokenRefresher finishes, sync runs immediately!
+                        lastFastSyncAttemptMs = 0L
+                        _state.value = _state.value.copy(
+                            isSyncing = false,
+                            lastError = "Refreshing Spotify session...",
+                            lastDiagnostic = "Token expired — refreshing session..."
+                        )
+                        return@withLock null
+                    }
+
                     if (firstPage == null) {
                         // Fallback to Web API if Pathfinder failed
                         val fallbackLiked = spotifyApi.fetchAllLikedTracksFallback()
                         if (fallbackLiked == null) {
-                            _state.value = _state.value.copy(isSyncing = false, lastError = "Spotify unreachable")
+                            val diag = pathfinder.lastHttpDiagnostic.ifBlank { "Spotify unreachable" }
+                            _state.value = _state.value.copy(
+                                isSyncing = false,
+                                lastError = diag,
+                                lastDiagnostic = diag
+                            )
                             return@withLock null
                         }
                         val diff = applyRemoteLikedDiff(fallbackLiked)
@@ -318,15 +350,20 @@ class SpotifySyncEngine(
                             isSyncing = false,
                             lastSyncedAtMs = System.currentTimeMillis(),
                             lastAddedFromSpotify = diff.first,
-                            lastRemovedFromSpotify = diff.second
+                            lastRemovedFromSpotify = diff.second,
+                            lastDiagnostic = "Synced ${fallbackLiked.size} likes via Spotify Web API"
                         )
-                        return@withLock SpotifySyncSummary(0, fallbackLiked.size, 0, 0)
+                        return@withLock FastSyncOutcome(fallbackLiked.size, diff.first, diff.second)
                     }
 
                     val fp = buildFingerprint(firstPage.totalCount, firstPage.tracks)
                     if (!force && fp == lastRemoteFingerprint && lastRemoteFingerprint.isNotBlank()) {
-                        _state.value = _state.value.copy(isSyncing = false, lastSyncedAtMs = System.currentTimeMillis())
-                        return@withLock SpotifySyncSummary(0, firstPage.totalCount, 0, 0)
+                        _state.value = _state.value.copy(
+                            isSyncing = false,
+                            lastSyncedAtMs = System.currentTimeMillis(),
+                            lastDiagnostic = "Up to date (${firstPage.totalCount} Spotify likes)"
+                        )
+                        return@withLock FastSyncOutcome(firstPage.totalCount, 0, 0)
                     }
 
                     val allTracks: List<Track> = if (firstPage.totalCount <= firstPage.tracks.size || firstPage.tracks.isEmpty()) {
@@ -351,11 +388,13 @@ class SpotifySyncEngine(
                         isSyncing = false,
                         lastSyncedAtMs = System.currentTimeMillis(),
                         lastAddedFromSpotify = diff.first,
-                        lastRemovedFromSpotify = diff.second
+                        lastRemovedFromSpotify = diff.second,
+                        lastDiagnostic = "Synced ${allTracks.size} likes (+${diff.first} / -${diff.second})"
                     )
-                    SpotifySyncSummary(0, allTracks.size, 0, 0)
+                    FastSyncOutcome(allTracks.size, diff.first, diff.second)
                 } catch (e: Throwable) {
-                    _state.value = _state.value.copy(isSyncing = false, lastError = e.message)
+                    val diag = pathfinder.lastHttpDiagnostic.ifBlank { e.message ?: "Sync error" }
+                    _state.value = _state.value.copy(isSyncing = false, lastError = diag, lastDiagnostic = diag)
                     null
                 }
             }
@@ -436,7 +475,12 @@ class SpotifySyncEngine(
                     isSyncing = false,
                     lastSyncedAtMs = System.currentTimeMillis(),
                     lastAddedFromSpotify = addedCount,
-                    lastRemovedFromSpotify = removedCount
+                    lastRemovedFromSpotify = removedCount,
+                    lastDiagnostic = if (remoteLiked != null) {
+                        "Synced ${remoteLiked.size} likes (+$addedCount / -$removedCount) & ${library.playlists.size} playlists"
+                    } else {
+                        pathfinder.lastHttpDiagnostic.ifBlank { "Liked songs fetch failed" }
+                    }
                 )
 
                 SpotifySyncSummary(
@@ -510,5 +554,5 @@ class SpotifySyncEngine(
                 ?.takeIf { it.isNotBlank() }
 
     private fun buildFingerprint(totalCount: Int, firstPageTracks: List<Track>): String =
-        "$totalCount:${firstPageTracks.take(20).joinToString(",") { it.id }}"
+        "$totalCount:${firstPageTracks.joinToString(",") { it.id }}"
 }

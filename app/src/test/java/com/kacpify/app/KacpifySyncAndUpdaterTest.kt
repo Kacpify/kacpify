@@ -205,4 +205,87 @@ class KacpifySyncAndUpdaterTest {
         )
         assertEquals(PerformanceTier.LITE, forcedFast)
     }
+
+    // ======================== PATHFINDER PARTIAL ERRORS & LIVE SEARCH PARSER TESTS ========================
+
+    @Test
+    fun pathfinderParser_parsesLibraryTracksEvenWithPartialGraphQlErrors() {
+        val rawWithPartialError = """
+            {
+              "data": {
+                "me": {
+                  "library": {
+                    "tracks": {
+                      "totalCount": 2,
+                      "pagingInfo": { "offset": 0, "limit": 50 },
+                      "items": [
+                        {
+                          "track": {
+                            "_uri": "spotify:track:4PTG3Z6ehGkBFwjybzWkR8",
+                            "data": {
+                              "__typename": "Track",
+                              "name": "Never Gonna Give You Up",
+                              "artists": { "items": [{ "uri": "spotify:artist:0gxyHStUsqpMadRV0Di1Qt", "profile": { "name": "Rick Astley" } }] },
+                              "albumOfTrack": { "uri": "spotify:album:5Z9iiGl2FcIfa3BMiv6OIw", "name": "Whenever You Need Somebody" },
+                              "duration": { "totalMilliseconds": 213573 }
+                            }
+                          }
+                        },
+                        {
+                          "track": {
+                            "_uri": "spotify:track:0000000000000000000000",
+                            "data": { "__typename": "RestrictedContent" }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              "errors": [
+                { "message": "Track unavailable in region", "path": ["me", "library", "tracks", "items", 1] }
+              ]
+            }
+        """.trimIndent()
+
+        val page = com.kacpify.app.data.spotify.SpotifyPathfinderParser.parseLibraryTracksPage(rawWithPartialError)
+        assertNotNull(page)
+        assertEquals(2, page?.totalCount)
+        assertEquals(1, page?.tracks?.size)
+        assertEquals("4PTG3Z6ehGkBFwjybzWkR8", page?.tracks?.first()?.spotifyId)
+    }
+
+    @Test
+    fun pathfinderParser_parsesAssistedCurationSearchTracks() {
+        val rawSearch = """
+            {
+              "data": {
+                "searchV2": {
+                  "tracksV2": {
+                    "items": [
+                      {
+                        "item": {
+                          "data": {
+                            "__typename": "Track",
+                            "uri": "spotify:track:6GyFP1nfCDB8lbD2bG0Hq9",
+                            "name": "Midnight City",
+                            "artists": { "items": [{ "uri": "spotify:artist:63MQldklfxkjYDoUE4Tppz", "profile": { "name": "M83" } }] },
+                            "albumOfTrack": { "uri": "spotify:album:6R0ynY7RF20ofs9GJR5TXR", "name": "Hurry Up, We're Dreaming" },
+                            "duration": { "totalMilliseconds": 243960 }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val tracks = com.kacpify.app.data.spotify.SpotifyPathfinderParser.parseAnyPathfinderTracks(rawSearch)
+        assertEquals(1, tracks.size)
+        assertEquals("6GyFP1nfCDB8lbD2bG0Hq9", tracks.first().spotifyId)
+        assertEquals("Midnight City", tracks.first().title)
+        assertEquals("M83", tracks.first().artist)
+    }
 }

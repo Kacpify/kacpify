@@ -17,10 +17,12 @@ import com.kacpify.app.data.model.LyricsResult
 import com.kacpify.app.data.model.SearchFilter
 import com.kacpify.app.data.model.SearchResults
 import com.kacpify.app.data.model.Track
+import com.kacpify.app.data.spotify.FastSyncOutcome
 import com.kacpify.app.data.spotify.HarvestedSpotifyData
 import com.kacpify.app.data.spotify.SpotifyApiClient
 import com.kacpify.app.data.spotify.SpotifySessionStore
 import com.kacpify.app.data.spotify.SpotifySyncEngine
+import com.kacpify.app.data.spotify.SpotifySyncState
 import com.kacpify.app.data.spotify.ToggleLikeOutcome
 import com.kacpify.app.data.ytmusic.InnerTubeClient
 import com.kacpify.app.data.ytmusic.InnerTubeParser
@@ -173,8 +175,11 @@ class MusicRepository(
     suspend fun syncSpotifyLibrary(): SpotifySyncSummary =
         spotifySyncEngine.syncFullLibrary()
 
-    suspend fun syncSpotifyLikesFast(force: Boolean = false, minIntervalMs: Long = 10_000L): SpotifySyncSummary? =
+    suspend fun syncSpotifyLikesFast(force: Boolean = false, minIntervalMs: Long = 1_500L): FastSyncOutcome? =
         spotifySyncEngine.syncLikedTracksFast(force = force, minIntervalMs = minIntervalMs)
+
+    fun observeSpotifySyncState(): kotlinx.coroutines.flow.StateFlow<SpotifySyncState> =
+        spotifySyncEngine.state
 
     suspend fun flushPendingSpotifyLikes(): Int =
         spotifySyncEngine.flushPendingLikes()

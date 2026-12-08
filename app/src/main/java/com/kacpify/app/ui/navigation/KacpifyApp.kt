@@ -268,6 +268,10 @@ private fun KacpifyMainApp(
     val searchHistory by repository.observeSearchHistory().collectAsState(initial = emptyList())
 
     var toastMessage by remember { mutableStateOf<String?>(null) }
+    fun showToast(msg: String) {
+        toastMessage = null
+        toastMessage = msg
+    }
     var showNowPlaying by remember { mutableStateOf(false) }
     var nowPlayingDragFraction by remember { mutableFloatStateOf(0f) }
     var showLyrics by remember { mutableStateOf(false) }
@@ -285,34 +289,49 @@ private fun KacpifyMainApp(
     var needsInstallPerm by remember { mutableStateOf(false) }
 
     var isRefreshingToken by remember { mutableStateOf(session.isTokenExpiredOrNearExpiry) }
+    var tokenRefreshNonce by remember { mutableIntStateOf(0) }
+    fun triggerTokenRefresh() {
+        tokenRefreshNonce++
+        isRefreshingToken = true
+    }
+
     LaunchedEffect(Unit) {
         container.spotifyApiClient.tokenRefreshNeeded.collect {
-            isRefreshingToken = true
+            triggerTokenRefresh()
         }
     }
     LaunchedEffect(Unit) {
         container.pathfinderClient.tokenRefreshNeeded.collect {
-            isRefreshingToken = true
+            triggerTokenRefresh()
         }
     }
     LaunchedEffect(session.expiresAtMs) {
         if (session.isTokenExpiredOrNearExpiry) {
-            isRefreshingToken = true
+            triggerTokenRefresh()
         }
     }
 
     // Automatic Two-Way Spotify <-> Kacpify Sync:
-    // 1. On startup & periodic 45s foreground check (lightweight 1-call fingerprint diff!)
+    // 1. Immediately on startup + live 15s foreground page-0 check (1 tiny ~4KB request!)
     LaunchedEffect(session.isLoggedIn) {
         if (!session.isLoggedIn) return@LaunchedEffect
         repository.syncSpotifyLikesFast(force = true, minIntervalMs = 0L)
         while (isActive) {
-            delay(45_000L)
-            repository.syncSpotifyLikesFast(force = false, minIntervalMs = 35_000L)
+            delay(15_000L)
+            val outcome = repository.syncSpotifyLikesFast(force = false, minIntervalMs = 12_000L)
+            if (outcome != null && (outcome.addedFromSpotify > 0 || outcome.removedFromSpotify > 0)) {
+                val msg = buildString {
+                    append("Synced with Spotify: ")
+                    if (outcome.addedFromSpotify > 0) append("+${outcome.addedFromSpotify} liked")
+                    if (outcome.addedFromSpotify > 0 && outcome.removedFromSpotify > 0) append(", ")
+                    if (outcome.removedFromSpotify > 0) append("-${outcome.removedFromSpotify} removed")
+                }
+                showToast(msg)
+            }
         }
     }
 
-    // 2. Immediately sync whenever user returns to Kacpify from Spotify (ON_RESUME)
+    // 2. Immediately sync whenever user switches back to Kacpify from Spotify (ON_RESUME, 1.5s throttle)
     DisposableEffect(lifecycleOwner, session.isLoggedIn) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -321,7 +340,16 @@ private fun KacpifyMainApp(
                 }
                 if (session.isLoggedIn) {
                     scope.launch {
-                        repository.syncSpotifyLikesFast(force = false, minIntervalMs = 10_000L)
+                        val outcome = repository.syncSpotifyLikesFast(force = false, minIntervalMs = 1_500L)
+                        if (outcome != null && (outcome.addedFromSpotify > 0 || outcome.removedFromSpotify > 0)) {
+                            val msg = buildString {
+                                append("Synced with Spotify: ")
+                                if (outcome.addedFromSpotify > 0) append("+${outcome.addedFromSpotify} liked")
+                                if (outcome.addedFromSpotify > 0 && outcome.removedFromSpotify > 0) append(", ")
+                                if (outcome.removedFromSpotify > 0) append("-${outcome.removedFromSpotify} removed")
+                            }
+                            showToast(msg)
+                        }
                     }
                 }
             }
@@ -374,16 +402,11 @@ private fun KacpifyMainApp(
         }
     }
 
-    fun showToast(msg: String) {
-        toastMessage = null
-        toastMessage = msg
-    }
-
     fun performSyncSpotify() {
         scope.launch {
             val cur = container.spotifySessionStore.getCurrent()
             if (cur.isTokenExpiredOrNearExpiry) {
-                isRefreshingToken = true
+                triggerTokenRefresh()
                 showToast("Refreshing Spotify session & syncing library...")
             } else {
                 showToast("Syncing with Spotify...")
@@ -391,7 +414,7 @@ private fun KacpifyMainApp(
                     .getOrElse { com.kacpify.app.data.repository.SpotifySyncSummary(0, 0, 0, 0) }
                 if (sum.playlistsSynced == 0 && sum.likedSongsSynced == 0) {
                     // Fallback to silent WebView refresh if token silently went stale
-                    isRefreshingToken = true
+                    triggerTokenRefresh()
                 } else {
                     showToast("Synced ${sum.playlistsSynced} playlists & ${sum.likedSongsSynced} Liked Songs")
                 }
@@ -521,38 +544,46 @@ private fun KacpifyMainApp(
         ) {
             // Invisible background WebView token refresher & Pathfinder/DOM Liked Songs syncer
             if (isRefreshingToken) {
-                SilentSpotifyTokenRefresher(
-                    onProgress = {},
-                    onRefreshed = { auth ->
-                        isRefreshingToken = false
-                        scope.launch {
-                            container.spotifySessionStore.updateToken(
-                                accessToken = auth.accessToken,
-                                clientToken = auth.clientToken,
-                                spDcCookie = auth.spDcCookie,
-                                expiresAtMs = auth.expiresAtMs
-                            )
-                            container.spotifySessionStore.updatePathfinderHashes(auth.pathfinderHashes)
-                            auth.harvestedData.profile?.let { prof ->
-                                val cur = container.spotifySessionStore.getCurrent()
-                                container.spotifySessionStore.saveSession(
-                                    cur.copy(
-                                        userId = prof.id.ifBlank { cur.userId },
-                                        displayName = prof.displayName.ifBlank { cur.displayName },
-                                        avatarUrl = prof.avatarUrl.ifBlank { cur.avatarUrl }
-                                    )
+                androidx.compose.runtime.key(tokenRefreshNonce) {
+                    SilentSpotifyTokenRefresher(
+                        spDcCookie = session.spDcCookie,
+                        onProgress = {},
+                        onTimeout = {
+                            isRefreshingToken = false
+                        },
+                        onRefreshed = { auth ->
+                            isRefreshingToken = false
+                            scope.launch {
+                                container.spotifySessionStore.updateToken(
+                                    accessToken = auth.accessToken,
+                                    clientToken = auth.clientToken,
+                                    spDcCookie = auth.spDcCookie,
+                                    expiresAtMs = auth.expiresAtMs
                                 )
-                            }
-                            repository.flushPendingSpotifyLikes()
-                            repository.saveHarvestedSpotifyData(auth.harvestedData)
-                            val sum = runCatching { repository.syncSpotifyLibrary() }
-                                .getOrElse { com.kacpify.app.data.repository.SpotifySyncSummary(0, 0, 0, 0) }
-                            if (sum.playlistsSynced > 0 || sum.likedSongsSynced > 0) {
-                                showToast("Synced ${sum.playlistsSynced} playlists & ${sum.likedSongsSynced} Liked Songs")
+                                container.spotifySessionStore.updatePathfinderHashes(auth.pathfinderHashes)
+                                auth.harvestedData.profile?.let { prof ->
+                                    val cur = container.spotifySessionStore.getCurrent()
+                                    container.spotifySessionStore.saveSession(
+                                        cur.copy(
+                                            userId = prof.id.ifBlank { cur.userId },
+                                            displayName = prof.displayName.ifBlank { cur.displayName },
+                                            avatarUrl = prof.avatarUrl.ifBlank { cur.avatarUrl }
+                                        )
+                                    )
+                                }
+                                repository.flushPendingSpotifyLikes()
+                                val sum = runCatching { repository.syncSpotifyLibrary() }
+                                    .getOrElse { com.kacpify.app.data.repository.SpotifySyncSummary(0, 0, 0, 0) }
+                                if (sum.playlistsSynced == 0 && sum.likedSongsSynced == 0 && auth.harvestedData.likedTracks.isNotEmpty()) {
+                                    repository.saveHarvestedSpotifyData(auth.harvestedData)
+                                }
+                                if (sum.playlistsSynced > 0 || sum.likedSongsSynced > 0) {
+                                    showToast("Synced ${sum.playlistsSynced} playlists & ${sum.likedSongsSynced} Liked Songs")
+                                }
                             }
                         }
-                    }
-                )
+                    )
+                }
             }
 
             // Main app container with iOS 26 depth scale-back & corner rounding when overlays open
@@ -621,6 +652,7 @@ private fun KacpifyMainApp(
                                     repository = repository,
                                     session = session,
                                     currentPlayingTrackId = activeTrack?.id,
+                                    likedTracks = likedTracks,
                                     likedTrackIds = likedTrackIds,
                                     downloadedTrackIds = downloadedTrackIds,
                                     activeDownloads = activeDownloads,

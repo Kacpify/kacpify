@@ -170,7 +170,14 @@ fun CollectionDetailScreen(
     }
 
     LaunchedEffect(mode) {
-        if (mode is CollectionMode.Remote) loadRemote()
+        when (mode) {
+            is CollectionMode.Remote -> loadRemote()
+            is CollectionMode.LikedSongs -> {
+                // Immediately pull latest Spotify likes/unlikes whenever opening Liked Songs!
+                repository.syncSpotifyLikesFast(force = true, minIntervalMs = 0L)
+            }
+            else -> Unit
+        }
     }
 
     val detail: CollectionDetail? = when (mode) {
