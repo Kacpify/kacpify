@@ -156,6 +156,7 @@ fun LibraryScreen(
     onOpenArtist: (String) -> Unit,
     onOpenProfileDrawer: () -> Unit,
     onPlayTrack: (Track, List<Track>, String) -> Unit,
+    onShowToast: (String) -> Unit = {},
     onTrackMoreClick: (Track) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -354,8 +355,14 @@ fun LibraryScreen(
                 savedCollections
             ) {
                 val savedPlaylists = savedCollections.filter { it.type == "PLAYLIST" }
-                val savedAlbums = savedCollections.filter { it.type == "ALBUM" }
-                val savedArtists = savedCollections.filter { it.type == "ARTIST" }
+                val savedAlbums = savedCollections
+                    .filter { it.type == "ALBUM" }
+                    .sortedByDescending { it.id.startsWith("sp_alb:") }
+                    .distinctBy { it.title.trim().lowercase() }
+                val savedArtists = savedCollections
+                    .filter { it.type == "ARTIST" }
+                    .sortedByDescending { it.id.startsWith("sp_art:") }
+                    .distinctBy { it.title.trim().lowercase() }
 
                 val list = mutableListOf<LibraryDisplayItem>()
                 if (selectedFilter == LibraryFilter.ALL || selectedFilter == LibraryFilter.PLAYLISTS) {
@@ -478,8 +485,15 @@ fun LibraryScreen(
             onCreate = { name ->
                 showCreateDialog = false
                 scope.launch {
-                    val newId = repository.createPlaylist(name)
-                    onOpenLocalPlaylist(newId)
+                    val spPlId = repository.createSpotifyPlaylist(name)
+                    if (spPlId != null) {
+                        onShowToast("Created \"$name\" on Kacpify & Spotify")
+                        onOpenRemoteCollection(spPlId)
+                    } else {
+                        val newId = repository.createPlaylist(name)
+                        onShowToast("Created local playlist \"$name\"")
+                        onOpenLocalPlaylist(newId)
+                    }
                 }
             }
         )

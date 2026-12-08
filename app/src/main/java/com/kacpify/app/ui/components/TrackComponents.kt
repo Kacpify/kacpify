@@ -29,12 +29,12 @@ import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.outlined.AddCircleOutline
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Insights
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
@@ -79,6 +79,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.kacpify.app.data.local.PlaylistSummary
+import com.kacpify.app.data.local.SavedCollectionEntity
 import com.kacpify.app.data.model.BrowseItem
 import com.kacpify.app.data.model.BrowseItemType
 import com.kacpify.app.data.model.Track
@@ -642,7 +643,7 @@ fun ProfileDrawerSheet(
             HorizontalDivider(color = Color.White.copy(alpha = 0.10f), modifier = Modifier.padding(vertical = 8.dp))
 
             SheetActionItem(
-                icon = Icons.Rounded.AutoAwesome,
+                icon = Icons.Rounded.Insights,
                 iconTint = Color(0xFFFF6B9D),
                 label = "Your 2026 Wrapped",
                 onClick = { onDismiss(); onOpenWrapped() }
@@ -650,7 +651,7 @@ fun ProfileDrawerSheet(
             SheetActionItem(
                 icon = Icons.Rounded.Sync,
                 iconTint = accent,
-                label = "Sync Spotify playlists & Liked Songs",
+                label = "Sync Spotify library, follows & history",
                 onClick = { onDismiss(); onSyncSpotify() }
             )
             SheetActionItem(
@@ -862,8 +863,10 @@ private fun SheetActionItem(
 @Composable
 fun AddToPlaylistBottomSheet(
     playlists: List<PlaylistSummary>,
+    spotifyPlaylists: List<SavedCollectionEntity> = emptyList(),
     onDismiss: () -> Unit,
     onSelectPlaylist: (Long) -> Unit,
+    onSelectSpotifyPlaylist: (SavedCollectionEntity) -> Unit = {},
     onCreatePlaylist: (String) -> Unit
 ) {
     val accent = LocalKacpifyAccent.current
@@ -881,49 +884,123 @@ fun AddToPlaylistBottomSheet(
             SheetActionItem(
                 icon = Icons.Rounded.Add,
                 iconTint = accent,
-                label = "New playlist",
+                label = "New playlist (synced with Spotify)",
                 onClick = { showCreateDialog = true }
             )
             HorizontalDivider(color = Color.White.copy(alpha = 0.10f), modifier = Modifier.padding(vertical = 6.dp))
-            if (playlists.isEmpty()) {
+            if (spotifyPlaylists.isEmpty() && playlists.isEmpty()) {
                 Text(
-                    text = "No local playlists yet — tap 'New playlist' above.",
+                    text = "No playlists yet — tap 'New playlist' above.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = SpotifyTextSecondary,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)
                 )
             } else {
-                LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
-                    items(playlists, key = { it.id }) { pl ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 2.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .spotifyBounceClick(scaleDown = 0.965f, enable3DTilt = false) {
-                                    onSelectPlaylist(pl.id)
-                                    onDismiss()
-                                }
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            PlaylistMosaicArt(
-                                urls = pl.coverUrls,
-                                modifier = Modifier.size(48.dp)
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .weight(1f, fill = false)
+                ) {
+                    if (spotifyPlaylists.isNotEmpty()) {
+                        item(key = "header_sp_playlists") {
+                            Text(
+                                text = "SPOTIFY PLAYLISTS",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.sp,
+                                color = accent,
+                                modifier = Modifier.padding(horizontal = 22.dp, vertical = 6.dp)
                             )
-                            Spacer(Modifier.width(14.dp))
-                            Column {
-                                Text(
-                                    text = pl.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = SpotifyTextPrimary
+                        }
+                        items(spotifyPlaylists, key = { "sp_${it.id}" }) { pl ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 2.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .spotifyBounceClick(scaleDown = 0.965f, enable3DTilt = false) {
+                                        onSelectSpotifyPlaylist(pl)
+                                        onDismiss()
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val upgraded = remember(pl.thumbnailUrl) { upgradeThumbnailUrl(pl.thumbnailUrl, 180) }
+                                KacpifyArtwork(
+                                    url = upgraded,
+                                    fallbackUrl = pl.thumbnailUrl,
+                                    contentDescription = pl.title,
+                                    modifier = Modifier.size(48.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    decodeSizePx = 144
                                 )
-                                Text(
-                                    text = "${pl.trackCount} songs",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = SpotifyTextSecondary
+                                Spacer(Modifier.width(14.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = pl.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SpotifyTextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = pl.subtitle.ifBlank { "Spotify Playlist" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = SpotifyTextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (playlists.isNotEmpty()) {
+                        item(key = "header_local_playlists") {
+                            Text(
+                                text = "LOCAL PLAYLISTS",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.sp,
+                                color = SpotifyTextSecondary,
+                                modifier = Modifier.padding(start = 22.dp, end = 22.dp, top = if (spotifyPlaylists.isNotEmpty()) 12.dp else 6.dp, bottom = 6.dp)
+                            )
+                        }
+                        items(playlists, key = { "local_${it.id}" }) { pl ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 2.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .spotifyBounceClick(scaleDown = 0.965f, enable3DTilt = false) {
+                                        onSelectPlaylist(pl.id)
+                                        onDismiss()
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                PlaylistMosaicArt(
+                                    urls = pl.coverUrls,
+                                    modifier = Modifier.size(48.dp)
                                 )
+                                Spacer(Modifier.width(14.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = pl.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SpotifyTextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${pl.trackCount} songs",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = SpotifyTextSecondary
+                                    )
+                                }
                             }
                         }
                     }
@@ -988,6 +1065,56 @@ fun CreatePlaylistDialog(
                 enabled = name.isNotBlank()
             ) {
                 Text("Create", color = accent, fontWeight = FontWeight.ExtraBold)
+            }
+        }
+    }
+}
+
+@Composable
+fun RenamePlaylistDialog(
+    currentName: String,
+    onDismiss: () -> Unit,
+    onRename: (String) -> Unit
+) {
+    val accent = LocalKacpifyAccent.current
+    var name by remember(currentName) { mutableStateOf(currentName) }
+    LiquidGlassDialog(onDismiss = onDismiss) {
+        Text(
+            text = "Rename playlist",
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+            color = SpotifyTextPrimary
+        )
+        Spacer(Modifier.height(14.dp))
+        OutlinedTextField(
+            value = name,
+            onValueChange = { name = it },
+            singleLine = true,
+            placeholder = { Text("Playlist name", color = SpotifyTextMuted) },
+            shape = RoundedCornerShape(16.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = accent,
+                unfocusedBorderColor = Color.White.copy(alpha = 0.24f),
+                focusedTextColor = SpotifyTextPrimary,
+                unfocusedTextColor = SpotifyTextPrimary,
+                cursorColor = accent
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(16.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+        ) {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = SpotifyTextSecondary)
+            }
+            Spacer(Modifier.width(6.dp))
+            TextButton(
+                onClick = { if (name.isNotBlank()) onRename(name.trim()) },
+                enabled = name.isNotBlank() && name.trim() != currentName.trim()
+            ) {
+                Text("Save", color = accent, fontWeight = FontWeight.ExtraBold)
             }
         }
     }

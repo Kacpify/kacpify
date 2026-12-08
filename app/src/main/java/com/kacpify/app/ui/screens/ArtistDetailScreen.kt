@@ -95,6 +95,7 @@ fun ArtistDetailScreen(
     onBack: () -> Unit,
     onPlayTracks: (List<Track>, Int, String, Boolean) -> Unit,
     onOpenBrowseItem: (BrowseItem) -> Unit,
+    onShowToast: (String) -> Unit = {},
     onTrackMoreClick: (Track) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -264,13 +265,25 @@ fun ArtistDetailScreen(
                                 )
                                 .spotifyBounceClick(scaleDown = 0.94f) {
                                     scope.launch {
-                                        repository.toggleSaveCollection(
+                                        val outcome = repository.toggleSaveCollection(
                                             id = art.browseId,
                                             title = art.name,
                                             subtitle = "Artist",
                                             thumbnailUrl = art.thumbnailUrl,
                                             type = "ARTIST",
                                             currentlySaved = isFollowed
+                                        )
+                                        onShowToast(
+                                            when {
+                                                outcome.isSaved && outcome.syncedWithSpotify ->
+                                                    "Following ${art.name} on Kacpify & Spotify"
+                                                !outcome.isSaved && outcome.syncedWithSpotify ->
+                                                    "Unfollowed ${art.name} on Kacpify & Spotify"
+                                                outcome.isSaved ->
+                                                    "Following ${art.name} in Your Library"
+                                                else ->
+                                                    "Unfollowed ${art.name}"
+                                            }
                                         )
                                     }
                                 }

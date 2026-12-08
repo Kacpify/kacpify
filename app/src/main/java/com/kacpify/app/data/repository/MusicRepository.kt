@@ -17,12 +17,15 @@ import com.kacpify.app.data.model.LyricsResult
 import com.kacpify.app.data.model.SearchFilter
 import com.kacpify.app.data.model.SearchResults
 import com.kacpify.app.data.model.Track
+import com.kacpify.app.data.spotify.CollectionSyncOutcome
 import com.kacpify.app.data.spotify.FastSyncOutcome
 import com.kacpify.app.data.spotify.HarvestedSpotifyData
+import com.kacpify.app.data.spotify.RealSpotifyWrappedBundle
 import com.kacpify.app.data.spotify.SpotifyApiClient
 import com.kacpify.app.data.spotify.SpotifySessionStore
 import com.kacpify.app.data.spotify.SpotifySyncEngine
 import com.kacpify.app.data.spotify.SpotifySyncState
+import com.kacpify.app.data.spotify.SpotifyTimeRange
 import com.kacpify.app.data.spotify.ToggleLikeOutcome
 import com.kacpify.app.data.ytmusic.InnerTubeClient
 import com.kacpify.app.data.ytmusic.InnerTubeParser
@@ -418,6 +421,35 @@ class MusicRepository(
         return plId
     }
 
+    /**
+     * Creates a real Spotify Wrapped playlist synced straight to the user's Spotify account
+     * (returns `sp_pl:<id>`), falling back to a local playlist ID if offline.
+     */
+    suspend fun createWrappedSpotifyPlaylist(tracks: List<Track>, title: String = "Your Top Songs 2026"): String? =
+        spotifySyncEngine.createSpotifyPlaylist(
+            name = title,
+            description = "Generated from your real Spotify top tracks via Kacpify",
+            initialTracks = tracks
+        )
+
+    suspend fun createSpotifyPlaylist(
+        name: String,
+        description: String = "",
+        initialTracks: List<Track> = emptyList()
+    ): String? = spotifySyncEngine.createSpotifyPlaylist(name, description, initialTracks)
+
+    suspend fun addTrackToSpotifyPlaylist(spotifyPlaylistId: String, track: Track): Boolean =
+        spotifySyncEngine.addTrackToSpotifyPlaylist(spotifyPlaylistId, track)
+
+    suspend fun removeTrackFromSpotifyPlaylist(spotifyPlaylistId: String, track: Track): Boolean =
+        spotifySyncEngine.removeTrackFromSpotifyPlaylist(spotifyPlaylistId, track)
+
+    suspend fun renameSpotifyPlaylist(spotifyPlaylistId: String, name: String, description: String? = null): Boolean =
+        spotifySyncEngine.renameSpotifyPlaylist(spotifyPlaylistId, name, description)
+
+    suspend fun fetchRealSpotifyWrapped(timeRange: SpotifyTimeRange = SpotifyTimeRange.LONG_TERM): RealSpotifyWrappedBundle =
+        spotifySyncEngine.fetchRealSpotifyWrapped(timeRange)
+
     fun observeDownloadedTracks(): Flow<List<Track>> =
         dao.observeDownloadedTracks().map { list -> list.map { it.toTrack() } }
 
@@ -501,21 +533,14 @@ class MusicRepository(
         thumbnailUrl: String,
         type: String,
         currentlySaved: Boolean
-    ) {
-        if (currentlySaved) {
-            dao.removeSavedCollection(id)
-        } else {
-            dao.saveCollection(
-                SavedCollectionEntity(
-                    id = id,
-                    title = title,
-                    subtitle = subtitle,
-                    thumbnailUrl = thumbnailUrl,
-                    type = type
-                )
-            )
-        }
-    }
+    ): CollectionSyncOutcome = spotifySyncEngine.toggleSaveCollectionAndSync(
+        id = id,
+        title = title,
+        subtitle = subtitle,
+        thumbnailUrl = thumbnailUrl,
+        type = type,
+        currentlySaved = currentlySaved
+    )
 
     suspend fun importPlaylistByUrl(urlOrId: String): CollectionDetail {
         val trimmed = urlOrId.trim()
@@ -535,14 +560,13 @@ class MusicRepository(
             }
         }
         val detail = fetchCollectionDetail(browseId)
-        dao.saveCollection(
-            SavedCollectionEntity(
-                id = detail.id,
-                title = detail.title,
-                subtitle = detail.subtitle.ifBlank { "${detail.tracks.size} songs" },
-                thumbnailUrl = detail.thumbnailUrl,
-                type = if (detail.isAlbum) "ALBUM" else "PLAYLIST"
-            )
+        toggleSaveCollection(
+            id = detail.id,
+            title = detail.title,
+            subtitle = detail.subtitle.ifBlank { "${detail.tracks.size} songs" },
+            thumbnailUrl = detail.thumbnailUrl,
+            type = if (detail.isAlbum) "ALBUM" else "PLAYLIST",
+            currentlySaved = false
         )
         return detail
     }

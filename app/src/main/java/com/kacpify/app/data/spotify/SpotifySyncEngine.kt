@@ -56,7 +56,28 @@ data class SpotifySyncState(
 data class FastSyncOutcome(
     val totalLiked: Int,
     val addedFromSpotify: Int,
-    val removedFromSpotify: Int
+    val removedFromSpotify: Int,
+    val collectionsChanged: Int = 0
+)
+
+data class CollectionSyncOutcome(
+    val isSaved: Boolean,
+    val syncedWithSpotify: Boolean
+)
+
+enum class SpotifyTimeRange(val label: String, val pathfinderKey: String, val v1Key: String) {
+    LONG_TERM("All Time", "LONG_TERM", "long_term"),
+    MID_TERM("6 Months", "MID_TERM", "medium_term"),
+    SHORT_TERM("4 Weeks", "SHORT_TERM", "short_term")
+}
+
+data class RealSpotifyWrappedBundle(
+    val timeRange: SpotifyTimeRange,
+    val topTracks: List<Track> = emptyList(),
+    val topArtists: List<SpotifyTopArtist> = emptyList(),
+    val recentTracks: List<Track> = emptyList(),
+    val topGenres: List<String> = emptyList(),
+    val isFromRealSpotify: Boolean = false
 )
 
 /**
@@ -85,6 +106,9 @@ class SpotifySyncEngine(
 
     @Volatile
     private var lastFastSyncAttemptMs: Long = 0L
+
+    @Volatile
+    private var lastLibraryV3SyncMs: Long = 0L
 
     /**
      * Immediately toggles like locally (0ms UI latency), enqueues durable sync outbox entry,
@@ -370,12 +394,22 @@ class SpotifySyncEngine(
 
                     val fp = buildFingerprint(firstPage.totalCount, firstPage.tracks)
                     if (!force && fp == lastRemoteFingerprint && lastRemoteFingerprint.isNotBlank()) {
+                        // Even when likes didn't change, check libraryV3 (playlists/albums/follows) every 25s!
+                        var colChanged = 0
+                        val nowLib = System.currentTimeMillis()
+                        if ((nowLib - lastLibraryV3SyncMs) >= 25_000L) {
+                            val libV3 = runCatching { pathfinder.fetchLibraryV3() }.getOrNull()
+                            if (libV3 != null && (libV3.playlists.isNotEmpty() || libV3.albums.isNotEmpty() || libV3.artists.isNotEmpty())) {
+                                lastLibraryV3SyncMs = nowLib
+                                colChanged = applyRemoteCollectionsDiff(libV3)
+                            }
+                        }
                         _state.value = _state.value.copy(
                             isSyncing = false,
                             lastSyncedAtMs = System.currentTimeMillis(),
                             lastDiagnostic = "Up to date (${firstPage.totalCount} Spotify likes)"
                         )
-                        return@withLock FastSyncOutcome(firstPage.totalCount, 0, 0)
+                        return@withLock FastSyncOutcome(firstPage.totalCount, 0, 0, colChanged)
                     }
 
                     val allTracks: List<Track> = if (firstPage.totalCount <= firstPage.tracks.size || firstPage.tracks.isEmpty()) {
@@ -396,6 +430,18 @@ class SpotifySyncEngine(
 
                     val diff = applyRemoteLikedDiff(allTracks)
                     lastRemoteFingerprint = fp
+
+                    // Also reconcile Playlists, Albums & Followed Artists (two-way!) at most once every 25s or on force
+                    var collectionsChanged = 0
+                    val nowLib = System.currentTimeMillis()
+                    if (force || (nowLib - lastLibraryV3SyncMs) >= 25_000L) {
+                        val libV3 = runCatching { pathfinder.fetchLibraryV3() }.getOrNull()
+                        if (libV3 != null && (libV3.playlists.isNotEmpty() || libV3.albums.isNotEmpty() || libV3.artists.isNotEmpty())) {
+                            lastLibraryV3SyncMs = nowLib
+                            collectionsChanged = applyRemoteCollectionsDiff(libV3)
+                        }
+                    }
+
                     _state.value = _state.value.copy(
                         isSyncing = false,
                         lastSyncedAtMs = System.currentTimeMillis(),
@@ -403,7 +449,7 @@ class SpotifySyncEngine(
                         lastRemovedFromSpotify = diff.second,
                         lastDiagnostic = "Synced ${allTracks.size} likes (+${diff.first} / -${diff.second})"
                     )
-                    FastSyncOutcome(allTracks.size, diff.first, diff.second)
+                    FastSyncOutcome(allTracks.size, diff.first, diff.second, collectionsChanged)
                 } catch (e: Throwable) {
                     val diag = pathfinder.lastHttpDiagnostic.ifBlank { e.message ?: "Sync error" }
                     _state.value = _state.value.copy(isSyncing = false, lastError = diag, lastDiagnostic = diag)
@@ -426,16 +472,20 @@ class SpotifySyncEngine(
                 // Step 1: Flush local outbox first so local likes/unlikes win over stale remote data
                 flushPendingLikes()
 
-                val (library, remoteLiked) = coroutineScope {
+                val (library, remoteLiked, remoteRecents) = coroutineScope {
                     val libDef = async { runCatching { pathfinder.fetchLibraryV3() }.getOrNull() }
                     val likedDef = async {
                         runCatching { pathfinder.fetchAllLikedTracks() }.getOrNull()
                             ?: spotifyApi.fetchAllLikedTracksFallback()
                     }
-                    Pair(libDef.await() ?: HarvestedSpotifyData(), likedDef.await())
+                    val recentsDef = async {
+                        runCatching { pathfinder.fetchRecentsTracks(30) }.getOrDefault(emptyList()).ifEmpty {
+                            runCatching { spotifyApi.fetchRecentlyPlayed(30) }.getOrDefault(emptyList())
+                        }
+                    }
+                    Triple(libDef.await(), likedDef.await(), recentsDef.await())
                 }
 
-                val now = System.currentTimeMillis()
                 var addedCount = 0
                 var removedCount = 0
 
@@ -446,41 +496,18 @@ class SpotifySyncEngine(
                     lastRemoteFingerprint = buildFingerprint(remoteLiked.size, remoteLiked.take(50))
                 }
 
-                library.playlists.forEachIndexed { idx, pl ->
-                    dao.saveCollection(
-                        SavedCollectionEntity(
-                            id = pl.browseId ?: pl.id,
-                            title = pl.title,
-                            subtitle = pl.subtitle,
-                            thumbnailUrl = pl.thumbnailUrl,
-                            type = "PLAYLIST",
-                            savedAt = now - idx * 1000L
-                        )
-                    )
+                if (remoteRecents.isNotEmpty()) {
+                    val baseTs = System.currentTimeMillis() - 60_000L
+                    remoteRecents.forEachIndexed { idx, track ->
+                        dao.upsertTrackMetadata(track.toEntity())
+                        dao.seedLastPlayedAtIfMissing(track.id, baseTs - idx * 30_000L)
+                    }
                 }
-                library.albums.forEachIndexed { idx, alb ->
-                    dao.saveCollection(
-                        SavedCollectionEntity(
-                            id = alb.browseId ?: alb.id,
-                            title = alb.title,
-                            subtitle = alb.subtitle,
-                            thumbnailUrl = alb.thumbnailUrl,
-                            type = "ALBUM",
-                            savedAt = now - idx * 1000L
-                        )
-                    )
-                }
-                library.artists.forEachIndexed { idx, art ->
-                    dao.saveCollection(
-                        SavedCollectionEntity(
-                            id = art.browseId ?: art.id,
-                            title = art.title,
-                            subtitle = "Artist",
-                            thumbnailUrl = art.thumbnailUrl,
-                            type = "ARTIST",
-                            savedAt = now - idx * 1000L
-                        )
-                    )
+
+                val safeLib = library ?: HarvestedSpotifyData()
+                if (library != null && (library.playlists.isNotEmpty() || library.albums.isNotEmpty() || library.artists.isNotEmpty())) {
+                    lastLibraryV3SyncMs = System.currentTimeMillis()
+                    applyRemoteCollectionsDiff(library)
                 }
 
                 _state.value = _state.value.copy(
@@ -489,17 +516,17 @@ class SpotifySyncEngine(
                     lastAddedFromSpotify = addedCount,
                     lastRemovedFromSpotify = removedCount,
                     lastDiagnostic = if (remoteLiked != null) {
-                        "Synced ${remoteLiked.size} likes (+$addedCount / -$removedCount) & ${library.playlists.size} playlists"
+                        "Synced ${remoteLiked.size} likes, ${safeLib.playlists.size} playlists, ${safeLib.artists.size} artists"
                     } else {
                         pathfinder.lastHttpDiagnostic.ifBlank { "Liked songs fetch failed" }
                     }
                 )
 
                 SpotifySyncSummary(
-                    playlistsSynced = library.playlists.size,
+                    playlistsSynced = safeLib.playlists.size,
                     likedSongsSynced = remoteLiked?.size ?: 0,
-                    albumsSynced = library.albums.size,
-                    artistsSynced = library.artists.size
+                    albumsSynced = safeLib.albums.size,
+                    artistsSynced = safeLib.artists.size
                 )
             } catch (e: Throwable) {
                 _state.value = _state.value.copy(isSyncing = false, lastError = e.message)
@@ -567,4 +594,359 @@ class SpotifySyncEngine(
 
     private fun buildFingerprint(totalCount: Int, firstPageTracks: List<Track>): String =
         "$totalCount:${firstPageTracks.joinToString(",") { it.id }}"
+
+    /**
+     * True two-way diff for Spotify Playlists, Saved Albums, and Followed Artists:
+     * adds new remote items AND removes local `sp_pl:`/`sp_alb:`/`sp_art:` items that were
+     * unfollowed/unsaved/deleted on Spotify. Returns total number of added + removed items.
+     */
+    private suspend fun applyRemoteCollectionsDiff(library: HarvestedSpotifyData): Int {
+        val now = System.currentTimeMillis()
+        val existingList = dao.getSavedCollectionsOnce()
+        val existingIds = existingList.map { it.id }.toSet()
+
+        val remoteItems = buildList {
+            library.playlists.forEachIndexed { idx, pl ->
+                add(
+                    SavedCollectionEntity(
+                        id = pl.browseId ?: pl.id,
+                        title = pl.title,
+                        subtitle = pl.subtitle,
+                        thumbnailUrl = pl.thumbnailUrl,
+                        type = "PLAYLIST",
+                        savedAt = now - idx * 1000L
+                    )
+                )
+            }
+            library.albums.forEachIndexed { idx, alb ->
+                add(
+                    SavedCollectionEntity(
+                        id = alb.browseId ?: alb.id,
+                        title = alb.title,
+                        subtitle = alb.subtitle,
+                        thumbnailUrl = alb.thumbnailUrl,
+                        type = "ALBUM",
+                        savedAt = now - idx * 1000L
+                    )
+                )
+            }
+            library.artists.forEachIndexed { idx, art ->
+                add(
+                    SavedCollectionEntity(
+                        id = art.browseId ?: art.id,
+                        title = art.title,
+                        subtitle = "Artist",
+                        thumbnailUrl = art.thumbnailUrl,
+                        type = "ARTIST",
+                        savedAt = now - idx * 1000L
+                    )
+                )
+            }
+        }
+
+        val remoteIds = remoteItems.map { it.id }.toSet()
+        val removalPlan = SpotifyLikeSyncMerger.computeCollectionRemovalDiff(
+            remoteSpotifyCollectionIds = remoteIds,
+            localSavedCollectionIds = existingList.map { it.id }
+        )
+
+        var changed = 0
+        val existingById = existingList.associateBy { it.id }
+        for (idToRemove in removalPlan.idsToRemoveLocally) {
+            dao.removeSavedCollection(idToRemove)
+            // Also clean up any non-Spotify local twin (e.g. YTM artist/album matched by title & type)
+            val removedEntity = existingById[idToRemove]
+            if (removedEntity != null) {
+                val removedTitle = removedEntity.title.trim().lowercase()
+                existingList
+                    .filter {
+                        it.id != idToRemove &&
+                            it.type == removedEntity.type &&
+                            it.title.trim().lowercase() == removedTitle &&
+                            !SpotifyLikeSyncMerger.isSpotifyCollectionId(it.id)
+                    }
+                    .forEach { twin -> dao.removeSavedCollection(twin.id) }
+            }
+            changed++
+        }
+        for (entity in remoteItems) {
+            if (entity.id !in existingIds) changed++
+            dao.saveCollection(entity)
+        }
+        return changed
+    }
+
+    // ======================== TWO-WAY FOLLOW ARTIST / SAVE ALBUM / FOLLOW PLAYLIST ========================
+
+    suspend fun toggleSaveCollectionAndSync(
+        id: String,
+        title: String,
+        subtitle: String,
+        thumbnailUrl: String,
+        type: String,
+        currentlySaved: Boolean
+    ): CollectionSyncOutcome = withContext(Dispatchers.IO) {
+        val newSaved = !currentlySaved
+        val session = sessionStore.getCurrent()
+
+        // Resolve canonical Spotify ID if already Spotify OR via live Pathfinder search for YTM artists/albums
+        val resolvedSpotifyId: String? = when {
+            id.startsWith(SpotifyApiClient.SPOTIFY_ARTIST_PREFIX) -> id.removePrefix(SpotifyApiClient.SPOTIFY_ARTIST_PREFIX)
+            id.startsWith(SpotifyApiClient.SPOTIFY_ALBUM_PREFIX) -> id.removePrefix(SpotifyApiClient.SPOTIFY_ALBUM_PREFIX)
+            id.startsWith(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX) -> id.removePrefix(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX)
+            session.isLoggedIn && type == "ARTIST" -> pathfinder.searchArtistId(title)
+            session.isLoggedIn && type == "ALBUM" -> pathfinder.searchAlbumId(title, subtitle)
+            else -> null
+        }
+
+        val canonicalId = when {
+            resolvedSpotifyId.isNullOrBlank() -> id
+            type == "ARTIST" -> "${SpotifyApiClient.SPOTIFY_ARTIST_PREFIX}$resolvedSpotifyId"
+            type == "ALBUM" -> "${SpotifyApiClient.SPOTIFY_ALBUM_PREFIX}$resolvedSpotifyId"
+            type == "PLAYLIST" -> "${SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX}$resolvedSpotifyId"
+            else -> id
+        }
+
+        // Optimistic local Room update (both requested id and canonical Spotify id so UI updates immediately!)
+        if (newSaved) {
+            dao.saveCollection(
+                SavedCollectionEntity(
+                    id = canonicalId,
+                    title = title,
+                    subtitle = subtitle,
+                    thumbnailUrl = thumbnailUrl,
+                    type = type
+                )
+            )
+            if (canonicalId != id) {
+                dao.saveCollection(
+                    SavedCollectionEntity(
+                        id = id,
+                        title = title,
+                        subtitle = subtitle,
+                        thumbnailUrl = thumbnailUrl,
+                        type = type
+                    )
+                )
+            }
+        } else {
+            dao.removeSavedCollection(id)
+            if (canonicalId != id) dao.removeSavedCollection(canonicalId)
+        }
+
+        if (!session.isLoggedIn || resolvedSpotifyId.isNullOrBlank()) {
+            return@withContext CollectionSyncOutcome(isSaved = newSaved, syncedWithSpotify = false)
+        }
+
+        val synced = syncMutex.withLock {
+            val uri = when (type) {
+                "ARTIST" -> "spotify:artist:$resolvedSpotifyId"
+                "ALBUM" -> "spotify:album:$resolvedSpotifyId"
+                "PLAYLIST" -> "spotify:playlist:$resolvedSpotifyId"
+                else -> return@withLock false
+            }
+
+            val result = if (type == "PLAYLIST") {
+                val rootRes = pathfinder.setPlaylistInRootlist(resolvedSpotifyId, add = newSaved)
+                if (rootRes == SpotifyWriteResult.SUCCESS) rootRes
+                else spotifyApi.setUriInLibraryResult(uri, newSaved)
+            } else {
+                val pfRes = pathfinder.setEntityInLibrary(uri, newSaved)
+                if (pfRes == SpotifyWriteResult.SUCCESS) pfRes
+                else spotifyApi.setUriInLibraryResult(uri, newSaved)
+            }
+            if (result == SpotifyWriteResult.SUCCESS) {
+                lastLibraryV3SyncMs = 0L
+                _state.value = _state.value.copy(
+                    lastDiagnostic = if (newSaved) "Synced $title to Spotify library" else "Removed $title from Spotify library"
+                )
+                true
+            } else false
+        }
+
+        CollectionSyncOutcome(isSaved = newSaved, syncedWithSpotify = synced)
+    }
+
+    // ======================== REAL SPOTIFY PLAYLIST CREATION / EDITING / TRACKS ========================
+
+    /**
+     * Creates a real playlist on Spotify (with initial tracks if provided) and saves it to Kacpify Library.
+     * Returns canonical `sp_pl:<id>` if created on Spotify, or null if offline/failed.
+     */
+    suspend fun createSpotifyPlaylist(
+        name: String,
+        description: String = "",
+        initialTracks: List<Track> = emptyList()
+    ): String? = withContext(Dispatchers.IO) {
+        val session = sessionStore.getCurrent()
+        if (!session.isLoggedIn) return@withContext null
+
+        val spPlaylistId = syncMutex.withLock {
+            pathfinder.createPlaylist(name, description)
+                ?: spotifyApi.createPlaylistFallback(name, description)
+        } ?: return@withContext null
+
+        val canonicalId = "${SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX}$spPlaylistId"
+        val uris = mutableListOf<String>()
+        for (t in initialTracks) {
+            val spId = extractSpotifyId(t)
+                ?: runCatching { reverseMatcher.resolveSpotifyTrack(t)?.spotifyId }.getOrNull()
+            if (!spId.isNullOrBlank()) uris.add("spotify:track:$spId")
+        }
+        if (uris.isNotEmpty()) {
+            val res = pathfinder.addTracksToPlaylist(spPlaylistId, uris)
+            if (res != SpotifyWriteResult.SUCCESS) {
+                spotifyApi.addTracksToPlaylistFallback(spPlaylistId, uris)
+            }
+        }
+
+        dao.saveCollection(
+            SavedCollectionEntity(
+                id = canonicalId,
+                title = name.trim(),
+                subtitle = "Playlist • ${session.displayName.ifBlank { "You" }}",
+                thumbnailUrl = initialTracks.firstOrNull()?.thumbnailUrl.orEmpty(),
+                type = "PLAYLIST",
+                savedAt = System.currentTimeMillis()
+            )
+        )
+        lastLibraryV3SyncMs = 0L
+        canonicalId
+    }
+
+    suspend fun addTrackToSpotifyPlaylist(spotifyPlaylistId: String, track: Track): Boolean =
+        withContext(Dispatchers.IO) {
+            val cleanPlId = spotifyPlaylistId.removePrefix(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX)
+            val spId = extractSpotifyId(track)
+                ?: runCatching { reverseMatcher.resolveSpotifyTrack(track)?.spotifyId }.getOrNull()
+                ?: return@withContext false
+
+            val uri = "spotify:track:$spId"
+            syncMutex.withLock {
+                val res = pathfinder.addTracksToPlaylist(cleanPlId, listOf(uri))
+                val ok = res == SpotifyWriteResult.SUCCESS ||
+                    spotifyApi.addTracksToPlaylistFallback(cleanPlId, listOf(uri)) == SpotifyWriteResult.SUCCESS
+                if (ok) {
+                    _state.value = _state.value.copy(lastDiagnostic = "Added \"${track.title}\" to Spotify playlist")
+                }
+                ok
+            }
+        }
+
+    suspend fun removeTrackFromSpotifyPlaylist(spotifyPlaylistId: String, track: Track): Boolean =
+        withContext(Dispatchers.IO) {
+            val cleanPlId = spotifyPlaylistId.removePrefix(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX)
+            val spId = extractSpotifyId(track)
+                ?: runCatching { reverseMatcher.resolveSpotifyTrack(track)?.spotifyId }.getOrNull()
+                ?: return@withContext false
+
+            val uri = "spotify:track:$spId"
+            syncMutex.withLock {
+                val res = pathfinder.removeTrackFromPlaylist(cleanPlId, uri)
+                val ok = res == SpotifyWriteResult.SUCCESS ||
+                    spotifyApi.removeTrackFromPlaylistFallback(cleanPlId, uri) == SpotifyWriteResult.SUCCESS
+                if (ok) {
+                    _state.value = _state.value.copy(lastDiagnostic = "Removed \"${track.title}\" from Spotify playlist")
+                }
+                ok
+            }
+        }
+
+    suspend fun renameSpotifyPlaylist(spotifyPlaylistId: String, newName: String, description: String? = null): Boolean =
+        withContext(Dispatchers.IO) {
+            val cleanPlId = spotifyPlaylistId.removePrefix(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX)
+            val canonicalId = "${SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX}$cleanPlId"
+            val ok = syncMutex.withLock {
+                val res = pathfinder.updatePlaylistDetails(cleanPlId, newName, description)
+                res == SpotifyWriteResult.SUCCESS ||
+                    spotifyApi.updatePlaylistDetailsFallback(cleanPlId, newName, description) == SpotifyWriteResult.SUCCESS
+            }
+            if (ok) {
+                val existing = dao.getSavedCollectionsOnce().firstOrNull { it.id == canonicalId }
+                if (existing != null) {
+                    dao.saveCollection(existing.copy(title = newName.trim()))
+                }
+                lastLibraryV3SyncMs = 0L
+            }
+            ok
+        }
+
+    // ======================== REAL SPOTIFY WRAPPED DATA ========================
+
+    /**
+     * Fetches authentic Wrapped data straight from the user's real Spotify account:
+     * Pathfinder `userTopContent` (zero v1 rate limits!) + `recents` + Web API artist genres fallback.
+     */
+    suspend fun fetchRealSpotifyWrapped(timeRange: SpotifyTimeRange = SpotifyTimeRange.LONG_TERM): RealSpotifyWrappedBundle =
+        withContext(Dispatchers.IO) {
+            val session = sessionStore.getCurrent()
+            if (!session.isLoggedIn) {
+                return@withContext RealSpotifyWrappedBundle(timeRange = timeRange, isFromRealSpotify = false)
+            }
+
+            coroutineScope {
+                val pfTopDef = async {
+                    runCatching { pathfinder.fetchUserTopContent(timeRange.pathfinderKey, 25, 15) }.getOrNull()
+                }
+                val v1ArtistsDef = async {
+                    runCatching { spotifyApi.fetchTopArtistsDetailed(15, timeRange.v1Key) }.getOrDefault(emptyList())
+                }
+                val v1TracksDef = async {
+                    runCatching { spotifyApi.fetchTopTracks(25, timeRange.v1Key) }.getOrDefault(emptyList())
+                }
+                val recentsDef = async {
+                    runCatching { pathfinder.fetchRecentsTracks(30) }.getOrDefault(emptyList()).ifEmpty {
+                        runCatching { spotifyApi.fetchRecentlyPlayed(30) }.getOrDefault(emptyList())
+                    }
+                }
+
+                val pfTop = pfTopDef.await()
+                val v1Artists = v1ArtistsDef.await()
+                val v1Tracks = v1TracksDef.await()
+                val recents = recentsDef.await()
+
+                // Merge Pathfinder top artists with Web API genres/avatars where available
+                val genresByArtistId = v1Artists.associate { it.spotifyId to it.genres }
+                val mergedArtists = if (!pfTop?.topArtists.isNullOrEmpty()) {
+                    pfTop!!.topArtists.map { a ->
+                        val g = genresByArtistId[a.spotifyId].orEmpty()
+                        if (g.isNotEmpty()) a.copy(genres = g) else a
+                    }
+                } else {
+                    v1Artists
+                }
+
+                val mergedTracks = if (!pfTop?.topTracks.isNullOrEmpty()) {
+                    pfTop!!.topTracks
+                } else {
+                    v1Tracks
+                }
+
+                val genreCounts = LinkedHashMap<String, Int>()
+                mergedArtists.forEach { artist ->
+                    artist.genres.forEach { g ->
+                        val clean = g.trim()
+                        if (clean.isNotBlank()) genreCounts[clean] = (genreCounts[clean] ?: 0) + 1
+                    }
+                }
+                val topGenres = genreCounts.entries
+                    .sortedByDescending { it.value }
+                    .take(5)
+                    .map { entry ->
+                        entry.key.split(" ").joinToString(" ") { w ->
+                            w.replaceFirstChar { c -> c.uppercase() }
+                        }
+                    }
+
+                val hasRealData = mergedTracks.isNotEmpty() || mergedArtists.isNotEmpty() || recents.isNotEmpty()
+                RealSpotifyWrappedBundle(
+                    timeRange = timeRange,
+                    topTracks = mergedTracks,
+                    topArtists = mergedArtists,
+                    recentTracks = recents,
+                    topGenres = topGenres,
+                    isFromRealSpotify = hasRealData
+                )
+            }
+        }
 }

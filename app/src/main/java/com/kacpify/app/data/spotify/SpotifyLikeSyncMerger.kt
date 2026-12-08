@@ -98,4 +98,32 @@ object SpotifyLikeSyncMerger {
             remoteFetchFailed = false
         )
     }
+
+    data class CollectionDiffPlan(
+        val idsToRemoveLocally: Set<String>,
+        val remoteFetchFailed: Boolean
+    )
+
+    fun isSpotifyCollectionId(id: String): Boolean =
+        id.startsWith(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX) ||
+            id.startsWith(SpotifyApiClient.SPOTIFY_ALBUM_PREFIX) ||
+            id.startsWith(SpotifyApiClient.SPOTIFY_ARTIST_PREFIX)
+
+    /**
+     * Computes two-way removals for saved Spotify playlists (`sp_pl:`), albums (`sp_alb:`),
+     * and followed artists (`sp_art:`), preserving pure non-Spotify local/YTM collections
+     * and never wiping on network failure (`remoteIds == null`).
+     */
+    fun computeCollectionRemovalDiff(
+        remoteSpotifyCollectionIds: Set<String>?,
+        localSavedCollectionIds: List<String>
+    ): CollectionDiffPlan {
+        if (remoteSpotifyCollectionIds == null) {
+            return CollectionDiffPlan(emptySet(), remoteFetchFailed = true)
+        }
+        val toRemove = localSavedCollectionIds.filterTo(LinkedHashSet()) { id ->
+            isSpotifyCollectionId(id) && id !in remoteSpotifyCollectionIds
+        }
+        return CollectionDiffPlan(idsToRemoveLocally = toRemove, remoteFetchFailed = false)
+    }
 }

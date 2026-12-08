@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Shuffle
@@ -46,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -68,6 +70,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.ColorUtils
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.palette.graphics.Palette
 import coil.Coil
 import coil.request.ImageRequest
@@ -79,6 +84,7 @@ import com.kacpify.app.ui.components.EmptyOrErrorState
 import com.kacpify.app.ui.components.KacpifyArtwork
 import com.kacpify.app.ui.components.PlayPauseMorphIcon
 import com.kacpify.app.ui.components.PlaylistMosaicArt
+import com.kacpify.app.ui.components.RenamePlaylistDialog
 import com.kacpify.app.ui.components.TrackListShimmer
 import com.kacpify.app.ui.components.TrackRow
 import com.kacpify.app.ui.components.spotifyBounceClick
@@ -117,15 +123,18 @@ fun CollectionDetailScreen(
     downloadedTrackIds: Set<String>,
     activeDownloads: Map<String, Float>,
     bottomContentPadding: Dp,
+    refreshTick: Int = 0,
     onBack: () -> Unit,
     onPlayTracks: (List<Track>, Int, String, Boolean) -> Unit,
     onTogglePlayPause: () -> Unit,
     onDownloadAll: (List<Track>) -> Unit,
     onSyncLikedSongs: () -> Unit = {},
+    onShowToast: (String) -> Unit = {},
     onArtistClick: (String) -> Unit,
-    onTrackMoreClick: (Track, Long?) -> Unit
+    onTrackMoreClick: (Track, Long?, String?) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val accent = LocalKacpifyAccent.current
     val bgColor = LocalKacpifyBackground.current
@@ -136,6 +145,7 @@ fun CollectionDetailScreen(
     var isLoading by remember { mutableStateOf(mode is CollectionMode.Remote) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
 
     val likedTracks by repository.observeLikedTracks().collectAsState(initial = emptyList())
     val downloadedTracks by repository.observeDownloadedTracks().collectAsState(initial = emptyList())
@@ -149,35 +159,56 @@ fun CollectionDetailScreen(
     }.collectAsState(initial = emptyList())
 
     val remoteId = (mode as? CollectionMode.Remote)?.browseId
+    val remoteSpotifyPlaylistId = remoteId?.takeIf { it.startsWith("sp_pl:") }
     val isRemoteSaved by remember(remoteId) {
         if (remoteId != null) repository.observeIsCollectionSaved(remoteId)
         else kotlinx.coroutines.flow.flowOf(false)
     }.collectAsState(initial = false)
 
-    fun loadRemote() {
+    fun loadRemote(silent: Boolean = false) {
         val id = remoteId ?: return
         scope.launch {
-            isLoading = true
-            errorMsg = null
+            if (!silent) {
+                isLoading = true
+                errorMsg = null
+            }
             try {
                 remoteDetail = repository.fetchCollectionDetail(id)
+                errorMsg = null
             } catch (e: Exception) {
-                errorMsg = e.message ?: "Failed to load collection"
+                if (!silent) errorMsg = e.message ?: "Failed to load collection"
             } finally {
-                isLoading = false
+                if (!silent) isLoading = false
             }
         }
     }
 
     LaunchedEffect(mode) {
         when (mode) {
-            is CollectionMode.Remote -> loadRemote()
+            is CollectionMode.Remote -> loadRemote(silent = false)
             is CollectionMode.LikedSongs -> {
                 // Immediately pull latest Spotify likes/unlikes whenever opening Liked Songs!
                 repository.syncSpotifyLikesFast(force = true, minIntervalMs = 0L)
             }
             else -> Unit
         }
+    }
+
+    LaunchedEffect(refreshTick) {
+        if (refreshTick > 0 && mode is CollectionMode.Remote) {
+            loadRemote(silent = true)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, remoteSpotifyPlaylistId) {
+        if (remoteSpotifyPlaylistId == null) return@DisposableEffect onDispose {}
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && remoteDetail != null) {
+                loadRemote(silent = true)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val detail: CollectionDetail? = when (mode) {
@@ -312,7 +343,38 @@ fun CollectionDetailScreen(
                                 Text("Sync Spotify", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
                             }
                         }
+                        if (remoteSpotifyPlaylistId != null && detail != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .appleGlassSurface(cornerRadius = 20.dp, enabled = glassOn)
+                                    .spotifyBounceClick(scaleDown = 0.90f) { showRenameDialog = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Rename playlist",
+                                    tint = SpotifyTextPrimary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
                         if (mode is CollectionMode.LocalPlaylist) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .appleGlassSurface(cornerRadius = 20.dp, enabled = glassOn)
+                                    .spotifyBounceClick(scaleDown = 0.90f) { showRenameDialog = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Rename playlist",
+                                    tint = SpotifyTextPrimary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
                             Box(
                                 modifier = Modifier
                                     .size(40.dp)
@@ -456,13 +518,25 @@ fun CollectionDetailScreen(
                                     .appleGlassSurface(cornerRadius = 22.dp, enabled = glassOn)
                                     .spotifyBounceClick(scaleDown = 0.90f) {
                                         scope.launch {
-                                            repository.toggleSaveCollection(
+                                            val outcome = repository.toggleSaveCollection(
                                                 id = detail.id,
                                                 title = detail.title,
                                                 subtitle = detail.subtitle,
                                                 thumbnailUrl = detail.thumbnailUrl,
                                                 type = if (detail.isAlbum) "ALBUM" else "PLAYLIST",
                                                 currentlySaved = isRemoteSaved
+                                            )
+                                            onShowToast(
+                                                when {
+                                                    outcome.isSaved && outcome.syncedWithSpotify ->
+                                                        "Saved \"${detail.title}\" to Kacpify & Spotify"
+                                                    !outcome.isSaved && outcome.syncedWithSpotify ->
+                                                        "Removed \"${detail.title}\" from Kacpify & Spotify"
+                                                    outcome.isSaved ->
+                                                        "Saved \"${detail.title}\" to Library"
+                                                    else ->
+                                                        "Removed \"${detail.title}\" from Library"
+                                                }
                                             )
                                         }
                                     },
@@ -576,7 +650,7 @@ fun CollectionDetailScreen(
                             downloadProgress = activeDownloads[track.id],
                             trackNumber = if (detail.isAlbum) index + 1 else null,
                             onClick = { onPlayTracks(detail.tracks, index, detail.title, false) },
-                            onMoreClick = { onTrackMoreClick(track, localPlId) }
+                            onMoreClick = { onTrackMoreClick(track, localPlId, remoteSpotifyPlaylistId) }
                         )
                     }
                 }
@@ -641,6 +715,33 @@ fun CollectionDetailScreen(
                     }
                 }
             }
+        }
+
+        if (showRenameDialog && detail != null) {
+            RenamePlaylistDialog(
+                currentName = detail.title,
+                onDismiss = { showRenameDialog = false },
+                onRename = { newName ->
+                    showRenameDialog = false
+                    scope.launch {
+                        when {
+                            mode is CollectionMode.LocalPlaylist -> {
+                                repository.renamePlaylist(mode.playlistId, newName)
+                                onShowToast("Renamed playlist to \"$newName\"")
+                            }
+                            remoteSpotifyPlaylistId != null -> {
+                                val ok = repository.renameSpotifyPlaylist(remoteSpotifyPlaylistId, newName)
+                                if (ok) {
+                                    remoteDetail = remoteDetail?.copy(title = newName)
+                                    onShowToast("Renamed \"$newName\" on Kacpify & Spotify")
+                                } else {
+                                    onShowToast("Couldn't rename playlist (only your own Spotify playlists can be edited)")
+                                }
+                            }
+                        }
+                    }
+                }
+            )
         }
 
         if (showDeleteConfirm && mode is CollectionMode.LocalPlaylist) {

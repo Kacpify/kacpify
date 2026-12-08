@@ -251,7 +251,7 @@ class KacpifyCoreTest {
         assertEquals("Kacper", stats.userName)
         assertEquals(60, stats.totalMinutes)
         assertEquals(15, stats.totalStreams)
-        assertEquals("Daft Punk", stats.topArtists.first().first)
+        assertEquals("Daft Punk", stats.topArtists.first().name)
     }
 
     @Test

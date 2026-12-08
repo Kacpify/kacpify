@@ -26,6 +26,21 @@ data class LibraryTracksPage(
     val limit: Int
 )
 
+data class SpotifyTopArtist(
+    val id: String,
+    val spotifyId: String,
+    val name: String,
+    val avatarUrl: String,
+    val genres: List<String> = emptyList()
+)
+
+data class SpotifyTopContentResult(
+    val topTracks: List<Track> = emptyList(),
+    val topArtists: List<SpotifyTopArtist> = emptyList(),
+    val totalTopTracks: Int = 0,
+    val totalTopArtists: Int = 0
+)
+
 object SpotifyPathfinderParser {
 
     fun parseProfileAttributes(rawJson: String): SpotifyProfile? {
@@ -327,6 +342,87 @@ object SpotifyPathfinderParser {
             }
             out.toList()
         }.getOrDefault(emptyList())
+    }
+
+    fun parseUserTopContent(rawJson: String): SpotifyTopContentResult? {
+        return runCatching {
+            val root = JsonParser.parseString(rawJson).asJsonObject
+            val profile = root.obj("data")?.obj("me")?.obj("profile") ?: return null
+
+            val tracksNode = profile.obj("topTracks")
+            val artistsNode = profile.obj("topArtists")
+
+            val tracks = ArrayList<Track>()
+            val seenTracks = HashSet<String>()
+            tracksNode?.arr("items")?.forEach { el ->
+                val wrapper = el.asObjOrNull() ?: return@forEach
+                val data = wrapper.obj("data") ?: wrapper
+                val uri = data.str("uri") ?: wrapper.str("uri") ?: wrapper.str("_uri") ?: ""
+                parsePathfinderTrackNode(uri, data)?.let { t ->
+                    if (seenTracks.add(t.id)) tracks.add(t)
+                }
+            }
+
+            val artists = ArrayList<SpotifyTopArtist>()
+            val seenArtists = HashSet<String>()
+            artistsNode?.arr("items")?.forEach { el ->
+                val wrapper = el.asObjOrNull() ?: return@forEach
+                val data = wrapper.obj("data") ?: wrapper
+                val uri = data.str("uri") ?: wrapper.str("uri") ?: wrapper.str("_uri") ?: ""
+                val spId = uri.substringAfter("spotify:artist:", "").takeIf { it.length >= 15 } ?: return@forEach
+                if (!seenArtists.add(spId)) return@forEach
+                val name = data.obj("profile")?.str("name")
+                    ?: data.str("name")
+                    ?: return@forEach
+                val avatar = data.obj("visuals")?.obj("avatarImage")?.arr("sources")?.bestSourceUrl()
+                    ?: data.obj("visualIdentityTrait")?.obj("squareCoverImage")?.obj("image")?.obj("data")?.arr("sources")?.bestEmbedImage()
+                    ?: ""
+                artists.add(
+                    SpotifyTopArtist(
+                        id = "${SpotifyApiClient.SPOTIFY_ARTIST_PREFIX}$spId",
+                        spotifyId = spId,
+                        name = name,
+                        avatarUrl = avatar
+                    )
+                )
+            }
+
+            if (tracks.isEmpty() && artists.isEmpty()) return null
+            SpotifyTopContentResult(
+                topTracks = tracks,
+                topArtists = artists,
+                totalTopTracks = tracksNode?.numInt("totalCount") ?: tracks.size,
+                totalTopArtists = artistsNode?.numInt("totalCount") ?: artists.size
+            )
+        }.getOrNull()
+    }
+
+    fun parseFirstSearchEntityId(rawJson: String, targetName: String, entityType: String): String? {
+        return runCatching {
+            val root = JsonParser.parseString(rawJson).asJsonObject
+            val searchV2 = root.obj("data")?.obj("searchV2") ?: return null
+            val items = when (entityType) {
+                "artist" -> searchV2.obj("artists")?.arr("items")
+                "album" -> searchV2.obj("albumsV2")?.arr("items")
+                else -> null
+            } ?: return null
+
+            val targetNorm = targetName.lowercase().replace(Regex("""[^\p{L}\p{N}\s]"""), " ").trim()
+            var fallbackId: String? = null
+            for (el in items) {
+                val obj = el.asObjOrNull() ?: continue
+                val data = obj.obj("data") ?: obj.obj("item")?.obj("data") ?: obj
+                val uri = data.str("uri") ?: obj.str("uri") ?: ""
+                val spId = uri.substringAfter("spotify:$entityType:", "").takeIf { it.length >= 15 } ?: continue
+                val name = data.obj("profile")?.str("name") ?: data.str("name") ?: ""
+                val nameNorm = name.lowercase().replace(Regex("""[^\p{L}\p{N}\s]"""), " ").trim()
+                if (fallbackId == null) fallbackId = spId
+                if (nameNorm == targetNorm || (targetNorm.length >= 3 && (nameNorm.contains(targetNorm) || targetNorm.contains(nameNorm)))) {
+                    return spId
+                }
+            }
+            fallbackId
+        }.getOrNull()
     }
 
     fun parseAnyPathfinderTracks(rawJson: String): List<Track> {

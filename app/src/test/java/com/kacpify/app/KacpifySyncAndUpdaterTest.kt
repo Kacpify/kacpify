@@ -2,9 +2,15 @@ package com.kacpify.app
 
 import com.kacpify.app.data.local.PerformanceMode
 import com.kacpify.app.data.model.Track
+import com.kacpify.app.data.spotify.RealSpotifyWrappedBundle
 import com.kacpify.app.data.spotify.SpotifyLikeSyncMerger
+import com.kacpify.app.data.spotify.SpotifyPathfinderParser
+import com.kacpify.app.data.spotify.SpotifySession
+import com.kacpify.app.data.spotify.SpotifyTimeRange
+import com.kacpify.app.data.spotify.SpotifyTopArtist
 import com.kacpify.app.data.spotify.YtMusicToSpotifyMatcher
 import com.kacpify.app.data.update.AppVersionComparator
+import com.kacpify.app.ui.screens.buildWrappedStats
 import com.kacpify.app.ui.theme.DevicePerformanceClassifier
 import com.kacpify.app.ui.theme.PerformanceTier
 import org.junit.Assert.assertEquals
@@ -336,5 +342,174 @@ class KacpifySyncAndUpdaterTest {
         val tracks = com.kacpify.app.data.spotify.SpotifyPathfinderParser.parseAnyPathfinderTracks(decorated)
         assertEquals(1, tracks.size)
         assertEquals("42VsgItocQwOQC3XWZ8JNA", tracks.first().spotifyId)
+    }
+
+    // ======================== TWO-WAY COLLECTIONS (PLAYLISTS/ALBUMS/FOLLOWS) DIFF TESTS ========================
+
+    @Test
+    fun collectionRemovalDiff_removesUnfollowedSpotifyItemsAndKeepsLocalYtmCollections() {
+        val localSaved = listOf(
+            "sp_pl:plKept",
+            "sp_pl:plDeletedOnSpotify",
+            "sp_alb:albUnsavedOnSpotify",
+            "sp_art:artUnfollowedOnSpotify",
+            "sp_art:artStillFollowed",
+            "VLytLocalPlaylist123",
+            "UCytArtist456"
+        )
+        val remoteSpotify = setOf("sp_pl:plKept", "sp_art:artStillFollowed")
+
+        val plan = SpotifyLikeSyncMerger.computeCollectionRemovalDiff(
+            remoteSpotifyCollectionIds = remoteSpotify,
+            localSavedCollectionIds = localSaved
+        )
+        assertFalse(plan.remoteFetchFailed)
+        assertEquals(
+            setOf("sp_pl:plDeletedOnSpotify", "sp_alb:albUnsavedOnSpotify", "sp_art:artUnfollowedOnSpotify"),
+            plan.idsToRemoveLocally
+        )
+
+        // Network failure (null) must never wipe saved collections
+        val failedPlan = SpotifyLikeSyncMerger.computeCollectionRemovalDiff(
+            remoteSpotifyCollectionIds = null,
+            localSavedCollectionIds = localSaved
+        )
+        assertTrue(failedPlan.remoteFetchFailed)
+        assertTrue(failedPlan.idsToRemoveLocally.isEmpty())
+    }
+
+    // ======================== REAL SPOTIFY WRAPPED & ENTITY SEARCH PARSER TESTS ========================
+
+    @Test
+    fun pathfinderParser_parsesUserTopContentForRealSpotifyWrapped() {
+        val rawTopContent = """
+            {
+              "data": {
+                "me": {
+                  "profile": {
+                    "topTracks": {
+                      "totalCount": 50,
+                      "items": [
+                        {
+                          "data": {
+                            "__typename": "Track",
+                            "uri": "spotify:track:0VjIjW4GlUZAMYd2vXMi3b",
+                            "name": "Blinding Lights",
+                            "artists": { "items": [{ "uri": "spotify:artist:1Xyo4u8uXC1ZmMpatF05PJ", "profile": { "name": "The Weeknd" } }] },
+                            "albumOfTrack": { "uri": "spotify:album:4yP0hdKOZPNshxUOjY0cZj", "name": "After Hours" },
+                            "duration": { "totalMilliseconds": 200040 }
+                          }
+                        }
+                      ]
+                    },
+                    "topArtists": {
+                      "totalCount": 20,
+                      "items": [
+                        {
+                          "data": {
+                            "__typename": "Artist",
+                            "uri": "spotify:artist:1Xyo4u8uXC1ZmMpatF05PJ",
+                            "profile": { "name": "The Weeknd" },
+                            "visuals": {
+                              "avatarImage": {
+                                "sources": [
+                                  { "url": "https://i.scdn.co/image/weeknd-640", "width": 640, "height": 640 }
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val result = SpotifyPathfinderParser.parseUserTopContent(rawTopContent)
+        assertNotNull(result)
+        assertEquals(1, result?.topTracks?.size)
+        assertEquals("Blinding Lights", result?.topTracks?.first()?.title)
+        assertEquals(1, result?.topArtists?.size)
+        assertEquals("The Weeknd", result?.topArtists?.first()?.name)
+        assertEquals("https://i.scdn.co/image/weeknd-640", result?.topArtists?.first()?.avatarUrl)
+        assertEquals("sp_art:1Xyo4u8uXC1ZmMpatF05PJ", result?.topArtists?.first()?.id)
+    }
+
+    @Test
+    fun pathfinderParser_resolvesArtistAndAlbumIdsFromLiveSearch() {
+        val rawArtists = """
+            {
+              "data": {
+                "searchV2": {
+                  "artists": {
+                    "items": [
+                      { "data": { "__typename": "Artist", "uri": "spotify:artist:0Y5tJX1MQlPlqiwlOH1tJY", "profile": { "name": "Travis Scott" } } }
+                    ]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val artistId = SpotifyPathfinderParser.parseFirstSearchEntityId(rawArtists, "Travis Scott", "artist")
+        assertEquals("0Y5tJX1MQlPlqiwlOH1tJY", artistId)
+
+        val rawAlbums = """
+            {
+              "data": {
+                "searchV2": {
+                  "albumsV2": {
+                    "items": [
+                      { "data": { "__typename": "Album", "uri": "spotify:album:18NOKLkZETa4sWwLMIm0UZ", "name": "UTOPIA" } }
+                    ]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val albumId = SpotifyPathfinderParser.parseFirstSearchEntityId(rawAlbums, "UTOPIA", "album")
+        assertEquals("18NOKLkZETa4sWwLMIm0UZ", albumId)
+    }
+
+    @Test
+    fun wrappedStats_prioritizesRealSpotifyTopContentOverLocalFallback() {
+        val session = SpotifySession(displayName = "Kacper", accessToken = "tok")
+        val realBundle = RealSpotifyWrappedBundle(
+            timeRange = SpotifyTimeRange.SHORT_TERM,
+            topTracks = listOf(
+                Track(id = "sp:real1", title = "Real Spotify Hit", artist = "Real Artist", spotifyId = "real1")
+            ),
+            topArtists = listOf(
+                SpotifyTopArtist(
+                    id = "sp_art:a1",
+                    spotifyId = "a1",
+                    name = "Real Artist",
+                    avatarUrl = "https://i.scdn.co/image/real-avatar",
+                    genres = listOf("synthwave", "electronic")
+                )
+            ),
+            topGenres = listOf("Synthwave", "Electronic"),
+            isFromRealSpotify = true
+        )
+        val localTrack = Track(id = "ytLocal", title = "Local Song", artist = "Local Artist")
+
+        val stats = buildWrappedStats(
+            session = session,
+            mostPlayed = listOf(localTrack),
+            likedTracks = emptyList(),
+            recentlyPlayed = emptyList(),
+            totalPlayCount = 12,
+            totalListeningMs = 900_000L,
+            realSpotify = realBundle
+        )
+
+        assertTrue(stats.isFromRealSpotify)
+        assertEquals("4 Weeks", stats.timeRangeLabel)
+        assertEquals("Real Spotify Hit", stats.topTracks.first().title)
+        assertEquals("Real Artist", stats.topArtists.first().name)
+        assertEquals("https://i.scdn.co/image/real-avatar", stats.topArtists.first().avatarUrl)
+        assertEquals("Synthwave", stats.topGenre)
+        assertEquals(15, stats.totalMinutes)
     }
 }

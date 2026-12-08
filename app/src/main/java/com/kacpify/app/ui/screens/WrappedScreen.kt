@@ -34,13 +34,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.LibraryAdd
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -67,7 +68,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kacpify.app.data.model.Track
+import com.kacpify.app.data.spotify.RealSpotifyWrappedBundle
 import com.kacpify.app.data.spotify.SpotifySession
+import com.kacpify.app.data.spotify.SpotifyTimeRange
 import com.kacpify.app.ui.components.KacpifyArtwork
 import com.kacpify.app.ui.components.SpotifyUserAvatar
 import com.kacpify.app.ui.components.rememberKacpifyHaptics
@@ -89,14 +92,26 @@ import com.kacpify.app.ui.theme.SpotifyPureBlack
 import com.kacpify.app.ui.theme.rememberKacpifyGlassStyle
 import kotlinx.coroutines.launch
 
+data class WrappedArtistStat(
+    val name: String,
+    val avatarUrl: String = "",
+    val sampleTrack: Track? = null,
+    val artistId: String? = null,
+    val genres: List<String> = emptyList()
+)
+
 data class WrappedStats(
     val userName: String,
     val totalMinutes: Int,
     val totalStreams: Int,
     val topTracks: List<Track>,
-    val topArtists: List<Pair<String, Track?>>,
+    val topArtists: List<WrappedArtistStat>,
     val soundAura: String,
-    val topGenre: String
+    val topGenre: String,
+    val topGenres: List<String> = emptyList(),
+    val isFromRealSpotify: Boolean = false,
+    val timeRangeLabel: String = SpotifyTimeRange.LONG_TERM.label,
+    val recentCount: Int = 0
 )
 
 fun buildWrappedStats(
@@ -105,52 +120,101 @@ fun buildWrappedStats(
     likedTracks: List<Track>,
     recentlyPlayed: List<Track>,
     totalPlayCount: Int,
-    totalListeningMs: Long
+    totalListeningMs: Long,
+    realSpotify: RealSpotifyWrappedBundle? = null
 ): WrappedStats {
-    val mergedTracks = (mostPlayed + recentlyPlayed + likedTracks)
+    val hasReal = realSpotify != null && realSpotify.isFromRealSpotify
+
+    val localMergedTracks = (mostPlayed + recentlyPlayed + likedTracks)
         .distinctBy { it.id }
 
-    val artistCounts = LinkedHashMap<String, Pair<Int, Track>>()
-    mergedTracks.forEachIndexed { idx, track ->
-        val primaryArtist = track.artist.split(",", "&").first().trim().ifBlank { "Various Artists" }
-        val weight = if (idx < mostPlayed.size) 5 else 2
-        val cur = artistCounts[primaryArtist]
-        if (cur == null) {
-            artistCounts[primaryArtist] = weight to track
-        } else {
-            artistCounts[primaryArtist] = (cur.first + weight) to cur.second
-        }
+    val mergedTracks = if (hasReal && realSpotify!!.topTracks.isNotEmpty()) {
+        realSpotify.topTracks
+    } else if (hasReal && realSpotify!!.recentTracks.isNotEmpty()) {
+        (realSpotify.recentTracks + localMergedTracks).distinctBy { it.id }
+    } else {
+        localMergedTracks
     }
 
-    val topArtists = artistCounts.entries
-        .sortedByDescending { it.value.first }
-        .take(5)
-        .map { it.key to it.value.second }
+    val topArtists: List<WrappedArtistStat> = if (hasReal && realSpotify!!.topArtists.isNotEmpty()) {
+        realSpotify.topArtists.take(10).map { spArtist ->
+            val matchingTrack = mergedTracks.firstOrNull { t ->
+                t.artist.contains(spArtist.name, ignoreCase = true)
+            }
+            WrappedArtistStat(
+                name = spArtist.name,
+                avatarUrl = spArtist.avatarUrl,
+                sampleTrack = matchingTrack,
+                artistId = spArtist.id,
+                genres = spArtist.genres
+            )
+        }
+    } else {
+        val artistCounts = LinkedHashMap<String, Pair<Int, Track>>()
+        mergedTracks.forEachIndexed { idx, track ->
+            val primaryArtist = track.artist.split(",", "&").first().trim().ifBlank { "Various Artists" }
+            val weight = if (idx < mostPlayed.size) 5 else 2
+            val cur = artistCounts[primaryArtist]
+            if (cur == null) {
+                artistCounts[primaryArtist] = weight to track
+            } else {
+                artistCounts[primaryArtist] = (cur.first + weight) to cur.second
+            }
+        }
+        artistCounts.entries
+            .sortedByDescending { it.value.first }
+            .take(5)
+            .map { entry ->
+                WrappedArtistStat(
+                    name = entry.key,
+                    avatarUrl = entry.value.second.highResThumbnailUrl,
+                    sampleTrack = entry.value.second,
+                    artistId = entry.value.second.artistId
+                )
+            }
+    }
 
     val trackedMins = (totalListeningMs / 60_000L).toInt()
-    val displayMinutes = if (trackedMins >= 5) trackedMins else (mergedTracks.size * 18).coerceAtLeast(120)
-    val displayStreams = if (totalPlayCount > 0) totalPlayCount else (mergedTracks.size * 4).coerceAtLeast(24)
+    val displayMinutes = when {
+        trackedMins >= 1 -> trackedMins
+        hasReal -> 0
+        else -> (mergedTracks.size * 18).coerceAtLeast(120)
+    }
+    val displayStreams = when {
+        totalPlayCount > 0 -> totalPlayCount
+        hasReal -> realSpotify!!.recentTracks.size.coerceAtLeast(mergedTracks.size)
+        else -> (mergedTracks.size * 4).coerceAtLeast(24)
+    }
 
     val auras = listOf(
         "Midnight Electric",
-        "Golden Synthwave",
-        "Velvet Late-Night",
-        "High-Voltage Pulse"
+        "Deep Velvet",
+        "After-Hours Pulse",
+        "High-Voltage Studio"
     )
-    val aura = auras[(displayMinutes + mergedTracks.size) % auras.size]
+    val seed = (topArtists.firstOrNull()?.name?.hashCode() ?: 0) + mergedTracks.size + displayMinutes
+    val aura = auras[(seed and Int.MAX_VALUE) % auras.size]
+
+    val realGenres = realSpotify?.topGenres.orEmpty()
+    val primaryGenre = realGenres.firstOrNull()
+        ?: if (mergedTracks.any { it.artist.contains("Weeknd", true) || it.artist.contains("Daft", true) }) {
+            "Synth-Pop & Electronic"
+        } else {
+            "Modern Studio Rotation"
+        }
 
     return WrappedStats(
         userName = session.displayName.ifBlank { "Listener" },
         totalMinutes = displayMinutes,
         totalStreams = displayStreams,
-        topTracks = mergedTracks.take(5),
+        topTracks = mergedTracks.take(25),
         topArtists = topArtists,
         soundAura = aura,
-        topGenre = if (mergedTracks.any { it.artist.contains("Weeknd", true) || it.artist.contains("Daft", true) }) {
-            "Synth-Pop & Electronic"
-        } else {
-            "Modern Studio Hits"
-        }
+        topGenre = primaryGenre,
+        topGenres = realGenres,
+        isFromRealSpotify = hasReal,
+        timeRangeLabel = realSpotify?.timeRange?.label ?: SpotifyTimeRange.LONG_TERM.label,
+        recentCount = realSpotify?.recentTracks?.size ?: recentlyPlayed.size
     )
 }
 
@@ -158,9 +222,12 @@ fun buildWrappedStats(
 fun WrappedStoryScreen(
     stats: WrappedStats,
     session: SpotifySession,
+    selectedRange: SpotifyTimeRange = SpotifyTimeRange.LONG_TERM,
+    isLoadingSpotify: Boolean = false,
+    onSelectRange: (SpotifyTimeRange) -> Unit = {},
     onClose: () -> Unit,
     onPlayTopTracks: (List<Track>, Int) -> Unit,
-    onSaveTopSongsPlaylist: (List<Track>) -> Unit,
+    onSaveTopSongsPlaylist: (List<Track>, String) -> Unit,
     onShareSummary: (WrappedStats) -> Unit
 ) {
     val totalSlides = 6
@@ -179,12 +246,12 @@ fun WrappedStoryScreen(
     val closeThresholdPx = with(density) { 140.dp.toPx() }
     val wrappedBackdrop = rememberLiquidGlassBackdrop()
 
-    LaunchedEffect(currentSlide, isPaused) {
-        if (isPaused) return@LaunchedEffect
+    LaunchedEffect(currentSlide, isPaused, selectedRange, isLoadingSpotify) {
+        if (isPaused || isLoadingSpotify) return@LaunchedEffect
         progressAnim.snapTo(0f)
         progressAnim.animateTo(
             targetValue = 1f,
-            animationSpec = tween(durationMillis = 6500, easing = LinearEasing)
+            animationSpec = tween(durationMillis = 7000, easing = LinearEasing)
         )
         if (currentSlide < totalSlides - 1) {
             slideDir = 1
@@ -347,7 +414,7 @@ fun WrappedStoryScreen(
                     }
                 }
 
-                // Header bar with user & Glass Close button
+                // Header bar with user, Spotify Live badge & Glass Close button
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -356,14 +423,44 @@ fun WrappedStoryScreen(
                 ) {
                     SpotifyUserAvatar(session = session, size = 32.dp, onClick = {})
                     Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = "2026 WRAPPED",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = 1.8.sp,
-                        color = Color.White,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "2026 WRAPPED",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 1.8.sp,
+                            color = Color.White
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (isLoadingSpotify) {
+                                CircularProgressIndicator(
+                                    color = accent,
+                                    strokeWidth = 1.6.dp,
+                                    modifier = Modifier.size(10.dp)
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = "Loading Spotify stats...",
+                                    fontSize = 10.5.sp,
+                                    color = Color.White.copy(alpha = 0.78f)
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (stats.isFromRealSpotify) accent else Color.White.copy(alpha = 0.5f))
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = if (stats.isFromRealSpotify) "Live from Spotify" else "Local Kacpify history",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White.copy(alpha = 0.80f)
+                                )
+                            }
+                        }
+                    }
                     val closeStyle = rememberKacpifyGlassStyle(cornerRadius = 19.dp, surfaceAlpha = 0.16f, tier = LiquidGlassTier.SURFACE)
                     Box(
                         modifier = Modifier
@@ -373,6 +470,37 @@ fun WrappedStoryScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close Wrapped", tint = Color.White, modifier = Modifier.size(20.dp))
+                    }
+                }
+
+                // Real Spotify Time-Range Selector (All Time / 6 Months / 4 Weeks)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SpotifyTimeRange.entries.forEach { range ->
+                        val active = range == selectedRange
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    if (active) Color.White else Color.Black.copy(alpha = 0.30f)
+                                )
+                                .spotifyBounceClick(scaleDown = 0.94f) {
+                                    haptics.tick()
+                                    onSelectRange(range)
+                                }
+                                .padding(horizontal = 13.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = range.label,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (active) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                color = if (active) SpotifyPureBlack else Color.White.copy(alpha = 0.88f)
+                            )
+                        }
                     }
                 }
 
@@ -407,7 +535,14 @@ fun WrappedStoryScreen(
                             stats = stats,
                             accent = accent,
                             glassOn = glassOn,
-                            onSavePlaylist = { onSaveTopSongsPlaylist(stats.topTracks) },
+                            onSavePlaylist = {
+                                val playlistTitle = when (selectedRange) {
+                                    SpotifyTimeRange.LONG_TERM -> "Your Top Songs 2026"
+                                    SpotifyTimeRange.MID_TERM -> "Your Top Songs • 6 Months"
+                                    SpotifyTimeRange.SHORT_TERM -> "Your Top Songs • 4 Weeks"
+                                }
+                                onSaveTopSongsPlaylist(stats.topTracks, playlistTitle)
+                            },
                             onShare = { onShareSummary(stats) }
                         )
                     }
@@ -432,12 +567,21 @@ private fun WrappedIntroSlide(stats: WrappedStats, accent: Color) {
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Icon(
-            imageVector = Icons.Rounded.AutoAwesome,
-            contentDescription = null,
-            tint = accent,
-            modifier = Modifier.size(60.dp).staggeredSpringEntrance(0)
-        )
+        Box(
+            modifier = Modifier
+                .size(72.dp)
+                .staggeredSpringEntrance(0)
+                .clip(RoundedCornerShape(20.dp))
+                .background(accent.copy(alpha = 0.18f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "26",
+                fontSize = 34.sp,
+                fontWeight = FontWeight.Black,
+                color = accent
+            )
+        }
         Spacer(Modifier.height(22.dp))
         Text(
             text = "${stats.userName},\nyour 2026\nWrapped is here.",
@@ -450,8 +594,12 @@ private fun WrappedIntroSlide(stats: WrappedStats, accent: Color) {
         )
         Spacer(Modifier.height(16.dp))
         Text(
-            text = "A look back at the songs, artists, and studio vibes that defined your year on Kacpify.",
-            fontSize = 16.sp,
+            text = if (stats.isFromRealSpotify) {
+                "Pulled live from your real Spotify account (${stats.timeRangeLabel}) — top tracks, top artists & genres."
+            } else {
+                "A look back at the songs and artists that defined your rotation on Kacpify."
+            },
+            fontSize = 15.5.sp,
             color = Color.White.copy(alpha = 0.86f),
             textAlign = TextAlign.Center,
             modifier = Modifier.staggeredSpringEntrance(2)
@@ -461,11 +609,13 @@ private fun WrappedIntroSlide(stats: WrappedStats, accent: Color) {
 
 @Composable
 private fun WrappedMinutesSlide(stats: WrappedStats, glassOn: Boolean) {
-    var started by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { started = true }
-    val animatedMinutes by animateIntAsState(
-        targetValue = if (started) stats.totalMinutes else 0,
-        animationSpec = tween(durationMillis = 1200),
+    var started by remember(stats.totalMinutes, stats.topTracks.size) { mutableStateOf(false) }
+    LaunchedEffect(stats.totalMinutes, stats.topTracks.size) { started = true }
+    val showTrackedMinutes = stats.totalMinutes >= 5 || !stats.isFromRealSpotify
+    val heroNumberTarget = if (showTrackedMinutes) stats.totalMinutes else stats.topTracks.size.coerceAtLeast(stats.topArtists.size)
+    val animatedHero by animateIntAsState(
+        targetValue = if (started) heroNumberTarget else 0,
+        animationSpec = tween(durationMillis = 1000),
         label = "minsAnim"
     )
     val cardStyle = rememberKacpifyGlassStyle(cornerRadius = 22.dp, surfaceAlpha = 0.18f, tier = LiquidGlassTier.SURFACE)
@@ -476,25 +626,48 @@ private fun WrappedMinutesSlide(stats: WrappedStats, glassOn: Boolean) {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = "YOU LISTENED NON-STOP",
-            fontSize = 13.sp,
+            text = if (stats.isFromRealSpotify) {
+                "YOUR SPOTIFY SNAPSHOT • ${stats.timeRangeLabel.uppercase()}"
+            } else {
+                "YOU LISTENED NON-STOP"
+            },
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 1.6.sp,
-            color = Color.White.copy(alpha = 0.82f)
+            letterSpacing = 1.5.sp,
+            color = Color.White.copy(alpha = 0.82f),
+            textAlign = TextAlign.Center
         )
         Spacer(Modifier.height(18.dp))
-        Text(
-            text = "%,d".format(animatedMinutes),
-            fontSize = 68.sp,
-            fontWeight = FontWeight.Black,
-            color = Color.White
-        )
-        Text(
-            text = "minutes of music",
-            fontSize = 24.sp,
-            fontWeight = FontWeight.ExtraBold,
-            color = Color.White
-        )
+        if (showTrackedMinutes) {
+            Text(
+                text = "%,d".format(animatedHero),
+                fontSize = 68.sp,
+                fontWeight = FontWeight.Black,
+                color = Color.White
+            )
+            Text(
+                text = "minutes on Kacpify",
+                fontSize = 22.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = Color.White
+            )
+        } else {
+            Text(
+                text = stats.topGenre,
+                fontSize = 36.sp,
+                lineHeight = 40.sp,
+                fontWeight = FontWeight.Black,
+                color = Color.White,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "your #1 Spotify genre",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White.copy(alpha = 0.86f)
+            )
+        }
         Spacer(Modifier.height(24.dp))
         Box(
             modifier = Modifier
@@ -504,8 +677,21 @@ private fun WrappedMinutesSlide(stats: WrappedStats, glassOn: Boolean) {
                 )
                 .padding(horizontal = 22.dp, vertical = 16.dp)
         ) {
+            val detailLine = buildString {
+                if (stats.isFromRealSpotify) {
+                    append("${stats.topTracks.size} real top tracks • ${stats.topArtists.size} top artists")
+                    if (stats.topGenres.size > 1) {
+                        append("\nTop genres: ")
+                        append(stats.topGenres.take(3).joinToString(" • "))
+                    } else if (stats.totalMinutes > 0) {
+                        append("\n${stats.totalMinutes} min tracked on Kacpify • ${stats.topGenre}")
+                    }
+                } else {
+                    append("Sound profile: ${stats.soundAura}\n${stats.totalStreams} total plays • ${stats.topGenre}")
+                }
+            }
             Text(
-                text = "Your 2026 Audio Aura: ${stats.soundAura} ✨\n${stats.totalStreams} total plays • ${stats.topGenre}",
+                text = detailLine,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White,
@@ -518,24 +704,32 @@ private fun WrappedMinutesSlide(stats: WrappedStats, glassOn: Boolean) {
 @Composable
 private fun WrappedTopArtistSlide(stats: WrappedStats) {
     val top = stats.topArtists.firstOrNull()
+    val heroArtUrl = top?.avatarUrl?.takeIf { it.isNotBlank() }
+        ?: top?.sampleTrack?.highResThumbnailUrl.orEmpty()
     Column(
         modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = "YOUR #1 TOP ARTIST",
-            fontSize = 13.sp,
+            text = if (stats.isFromRealSpotify) {
+                "YOUR #1 SPOTIFY ARTIST • ${stats.timeRangeLabel.uppercase()}"
+            } else {
+                "YOUR #1 TOP ARTIST"
+            },
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 1.6.sp,
-            color = Color.White.copy(alpha = 0.85f)
+            letterSpacing = 1.5.sp,
+            color = Color.White.copy(alpha = 0.85f),
+            textAlign = TextAlign.Center
         )
         Spacer(Modifier.height(24.dp))
         KacpifyArtwork(
-            url = top?.second?.highResThumbnailUrl.orEmpty(),
-            fallbackUrl = top?.second?.thumbnailUrl,
-            contentDescription = top?.first,
+            url = heroArtUrl,
+            fallbackUrl = top?.sampleTrack?.thumbnailUrl,
+            contentDescription = top?.name,
             shape = CircleShape,
+            placeholderIcon = Icons.Rounded.Person,
             modifier = Modifier
                 .size(214.dp)
                 .staggeredSpringEntrance(1)
@@ -543,19 +737,31 @@ private fun WrappedTopArtistSlide(stats: WrappedStats) {
         )
         Spacer(Modifier.height(24.dp))
         Text(
-            text = top?.first ?: "Your Favorite Artist",
+            text = top?.name ?: "Your Favorite Artist",
             fontSize = 32.sp,
             fontWeight = FontWeight.Black,
             color = Color.White,
             textAlign = TextAlign.Center
         )
-        if (stats.topArtists.size > 1) {
-            Spacer(Modifier.height(22.dp))
+        if (!top?.genres.isNullOrEmpty()) {
+            Spacer(Modifier.height(8.dp))
             Text(
-                text = "Followed by: " + stats.topArtists.drop(1).joinToString(" • ") { it.first },
+                text = top!!.genres.take(3).joinToString(" • ") { g ->
+                    g.split(" ").joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+                },
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White.copy(alpha = 0.72f),
+                textAlign = TextAlign.Center
+            )
+        }
+        if (stats.topArtists.size > 1) {
+            Spacer(Modifier.height(20.dp))
+            Text(
+                text = "Followed by: " + stats.topArtists.drop(1).take(4).joinToString(" • ") { it.name },
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = Color.White.copy(alpha = 0.82f),
+                color = Color.White.copy(alpha = 0.84f),
                 textAlign = TextAlign.Center
             )
         }
@@ -574,11 +780,16 @@ private fun WrappedTopSongSlide(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = "YOUR #1 SONG OF 2026",
-            fontSize = 13.sp,
+            text = if (stats.isFromRealSpotify) {
+                "YOUR #1 SPOTIFY SONG • ${stats.timeRangeLabel.uppercase()}"
+            } else {
+                "YOUR #1 SONG OF 2026"
+            },
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 1.6.sp,
-            color = Color.White.copy(alpha = 0.85f)
+            letterSpacing = 1.5.sp,
+            color = Color.White.copy(alpha = 0.85f),
+            textAlign = TextAlign.Center
         )
         Spacer(Modifier.height(24.dp))
         KacpifyArtwork(
@@ -631,6 +842,7 @@ private fun WrappedTopFiveSongsSlide(
     onPlayIndex: (Int) -> Unit
 ) {
     val rowStyle = rememberKacpifyGlassStyle(cornerRadius = 18.dp, surfaceAlpha = 0.16f, tier = LiquidGlassTier.SURFACE)
+    val topFive = stats.topTracks.take(5)
     Column(
         modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp),
         verticalArrangement = Arrangement.Center
@@ -641,8 +853,16 @@ private fun WrappedTopFiveSongsSlide(
             fontWeight = FontWeight.Black,
             color = Color.White
         )
-        Spacer(Modifier.height(18.dp))
-        if (stats.topTracks.isEmpty()) {
+        if (stats.isFromRealSpotify) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "From your Spotify ${stats.timeRangeLabel.lowercase()} listening",
+                fontSize = 12.5.sp,
+                color = Color.White.copy(alpha = 0.78f)
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        if (topFive.isEmpty()) {
             Text(
                 text = "Listen to a few tracks to build your Top 5 list!",
                 color = Color.White.copy(alpha = 0.8f),
@@ -650,7 +870,7 @@ private fun WrappedTopFiveSongsSlide(
             )
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                stats.topTracks.forEachIndexed { idx, track ->
+                topFive.forEachIndexed { idx, track ->
                     val touch = rememberGlassTouchState()
                     Row(
                         modifier = Modifier
@@ -730,21 +950,27 @@ private fun WrappedSummarySlide(
                 )
                 .padding(22.dp)
         ) {
-            Text(
-                text = "KACPIFY 2026 WRAPPED",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = 1.6.sp,
-                color = accent
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (stats.isFromRealSpotify) "SPOTIFY WRAPPED • ${stats.timeRangeLabel.uppercase()}" else "KACPIFY 2026 WRAPPED",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 1.4.sp,
+                    color = accent
+                )
+            }
             Spacer(Modifier.height(12.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Top Artists", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White.copy(alpha = 0.72f))
                     Spacer(Modifier.height(6.dp))
-                    stats.topArtists.take(5).forEachIndexed { i, (name, _) ->
+                    stats.topArtists.take(5).forEachIndexed { i, artist ->
                         Text(
-                            text = "${i + 1}. $name",
+                            text = "${i + 1}. ${artist.name}",
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
@@ -771,8 +997,17 @@ private fun WrappedSummarySlide(
             Spacer(Modifier.height(18.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Column {
-                    Text("Minutes Listened", fontSize = 11.sp, color = Color.White.copy(alpha = 0.7f))
-                    Text("%,d".format(stats.totalMinutes), fontSize = 22.sp, fontWeight = FontWeight.Black, color = accent)
+                    Text(
+                        text = if (stats.totalMinutes > 0) "Kacpify Minutes" else "Top Tracks",
+                        fontSize = 11.sp,
+                        color = Color.White.copy(alpha = 0.7f)
+                    )
+                    Text(
+                        text = if (stats.totalMinutes > 0) "%,d".format(stats.totalMinutes) else "${stats.topTracks.size}",
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Black,
+                        color = accent
+                    )
                 }
                 Column(horizontalAlignment = Alignment.End) {
                     Text("Top Genre", fontSize = 11.sp, color = Color.White.copy(alpha = 0.7f))
@@ -792,7 +1027,7 @@ private fun WrappedSummarySlide(
             ) {
                 Icon(Icons.Rounded.LibraryAdd, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text("Save 'Your Top Songs 2026' Playlist", fontWeight = FontWeight.ExtraBold)
+                Text("Save Top ${stats.topTracks.size} Songs to Spotify", fontWeight = FontWeight.ExtraBold)
             }
             Spacer(Modifier.height(10.dp))
         }

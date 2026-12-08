@@ -182,19 +182,48 @@ class SpotifyApiClient(
         }
     }
 
-    suspend fun fetchTopTracks(limit: Int = 20): List<Track> = withContext(Dispatchers.IO) {
+    suspend fun fetchTopTracks(limit: Int = 25, timeRange: String = "long_term"): List<Track> = withContext(Dispatchers.IO) {
         if (isApiV1InCooldown()) return@withContext emptyList()
-        val json = authedGet("$API_BASE/me/top/tracks?limit=$limit&time_range=short_term")
-        val items = json.arr("items") ?: return@withContext emptyList()
-        items.mapNotNull { el -> el.asObjOrNull()?.let(::parseTrackObject) }
+        runCatching {
+            val json = authedGet("$API_BASE/me/top/tracks?limit=$limit&time_range=$timeRange")
+            val items = json.arr("items") ?: return@runCatching emptyList()
+            items.mapNotNull { el -> el.asObjOrNull()?.let(::parseTrackObject) }
+        }.getOrDefault(emptyList())
     }
 
-    suspend fun fetchTopArtists(limit: Int = 15): List<BrowseItem> = withContext(Dispatchers.IO) {
+    suspend fun fetchTopArtists(limit: Int = 15, timeRange: String = "long_term"): List<BrowseItem> = withContext(Dispatchers.IO) {
         if (isApiV1InCooldown()) return@withContext emptyList()
-        val json = authedGet("$API_BASE/me/top/artists?limit=$limit&time_range=short_term")
-        val items = json.arr("items") ?: return@withContext emptyList()
-        items.mapNotNull { el -> el.asObjOrNull()?.let(::parseArtistItem) }
+        runCatching {
+            val json = authedGet("$API_BASE/me/top/artists?limit=$limit&time_range=$timeRange")
+            val items = json.arr("items") ?: return@runCatching emptyList()
+            items.mapNotNull { el -> el.asObjOrNull()?.let(::parseArtistItem) }
+        }.getOrDefault(emptyList())
     }
+
+    suspend fun fetchTopArtistsDetailed(limit: Int = 15, timeRange: String = "long_term"): List<SpotifyTopArtist> =
+        withContext(Dispatchers.IO) {
+            if (isApiV1InCooldown()) return@withContext emptyList()
+            runCatching {
+                val json = authedGet("$API_BASE/me/top/artists?limit=$limit&time_range=$timeRange")
+                val items = json.arr("items") ?: return@runCatching emptyList()
+                items.mapNotNull { el ->
+                    val obj = el.asObjOrNull() ?: return@mapNotNull null
+                    val id = obj.str("id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val name = obj.str("name")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val avatar = obj.arr("images")?.bestSpotifyImage().orEmpty()
+                    val genres = obj.arr("genres")?.mapNotNull { g ->
+                        g.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+                    }.orEmpty()
+                    SpotifyTopArtist(
+                        id = "$SPOTIFY_ARTIST_PREFIX$id",
+                        spotifyId = id,
+                        name = name,
+                        avatarUrl = avatar,
+                        genres = genres
+                    )
+                }
+            }.getOrDefault(emptyList())
+        }
 
     suspend fun fetchNewReleases(limit: Int = 20): List<BrowseItem> = withContext(Dispatchers.IO) {
         if (isApiV1InCooldown()) return@withContext emptyList()
@@ -489,6 +518,156 @@ class SpotifyApiClient(
 
     suspend fun setSpotifyTrackLiked(spotifyTrackId: String, liked: Boolean): Boolean =
         setSpotifyTrackLikedResult(spotifyTrackId, liked) == SpotifyWriteResult.SUCCESS
+
+    /**
+     * Generic Web API 2026 `/v1/me/library` fallback for saving/following any Spotify URI
+     * (`spotify:artist:...`, `spotify:album:...`, `spotify:playlist:...`, `spotify:track:...`).
+     */
+    suspend fun setUriInLibraryResult(spotifyUri: String, saved: Boolean): SpotifyWriteResult =
+        withContext(Dispatchers.IO) {
+            if (isApiV1InCooldown()) return@withContext SpotifyWriteResult.RATE_LIMITED
+            val session = sessionStore.getCurrent()
+            if (session.accessToken.isBlank()) {
+                _tokenRefreshNeeded.tryEmit(Unit)
+                return@withContext SpotifyWriteResult.UNAUTHORIZED
+            }
+            val url = "$API_BASE/me/library".toHttpUrl().newBuilder()
+                .addQueryParameter("uris", spotifyUri)
+                .build()
+                .toString()
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .header("User-Agent", WEB_PLAYER_UA)
+                .header("Origin", "https://open.spotify.com")
+                .header("Referer", "https://open.spotify.com/")
+                .header("App-Platform", "WebPlayer")
+            if (session.clientToken.isNotBlank()) reqBuilder.header("client-token", session.clientToken)
+            val req = if (saved) reqBuilder.put(ByteArray(0).toRequestBody(null)).build()
+            else reqBuilder.delete().build()
+
+            runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    when {
+                        resp.isSuccessful -> SpotifyWriteResult.SUCCESS
+                        resp.code == 401 -> {
+                            _tokenRefreshNeeded.tryEmit(Unit)
+                            SpotifyWriteResult.UNAUTHORIZED
+                        }
+                        resp.code == 429 -> {
+                            val retryAfterSec = resp.header("Retry-After")?.toLongOrNull() ?: 600L
+                            apiV1CooldownUntilMs = System.currentTimeMillis() + retryAfterSec.coerceAtLeast(120L) * 1000L
+                            SpotifyWriteResult.RATE_LIMITED
+                        }
+                        else -> SpotifyWriteResult.FAILED
+                    }
+                }
+            }.getOrDefault(SpotifyWriteResult.FAILED)
+        }
+
+    suspend fun createPlaylistFallback(name: String, description: String = ""): String? = withContext(Dispatchers.IO) {
+        if (isApiV1InCooldown()) return@withContext null
+        val session = sessionStore.getCurrent()
+        if (session.accessToken.isBlank() || session.userId.isBlank()) return@withContext null
+        val body = JsonObject().apply {
+            addProperty("name", name.trim())
+            addProperty("description", description.trim())
+            addProperty("public", false)
+        }
+        val reqBuilder = Request.Builder()
+            .url("$API_BASE/users/${session.userId}/playlists")
+            .header("Authorization", "Bearer ${session.accessToken}")
+            .header("User-Agent", WEB_PLAYER_UA)
+            .header("Content-Type", "application/json")
+        if (session.clientToken.isNotBlank()) reqBuilder.header("client-token", session.clientToken)
+        runCatching {
+            httpClient.newCall(reqBuilder.post(body.toString().toRequestBody(null)).build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject.str("id")
+            }
+        }.getOrNull()
+    }
+
+    suspend fun addTracksToPlaylistFallback(spotifyPlaylistId: String, trackUris: List<String>): SpotifyWriteResult =
+        withContext(Dispatchers.IO) {
+            if (isApiV1InCooldown()) return@withContext SpotifyWriteResult.RATE_LIMITED
+            val session = sessionStore.getCurrent()
+            if (session.accessToken.isBlank()) return@withContext SpotifyWriteResult.UNAUTHORIZED
+            val body = JsonObject().apply {
+                add("uris", JsonArray().apply { trackUris.forEach { add(it) } })
+            }
+            val reqBuilder = Request.Builder()
+                .url("$API_BASE/playlists/$spotifyPlaylistId/tracks")
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .header("User-Agent", WEB_PLAYER_UA)
+                .header("Content-Type", "application/json")
+            if (session.clientToken.isNotBlank()) reqBuilder.header("client-token", session.clientToken)
+            runCatching {
+                httpClient.newCall(reqBuilder.post(body.toString().toRequestBody(null)).build()).execute().use { resp ->
+                    when {
+                        resp.isSuccessful -> SpotifyWriteResult.SUCCESS
+                        resp.code == 401 -> SpotifyWriteResult.UNAUTHORIZED
+                        resp.code == 429 -> SpotifyWriteResult.RATE_LIMITED
+                        else -> SpotifyWriteResult.FAILED
+                    }
+                }
+            }.getOrDefault(SpotifyWriteResult.FAILED)
+        }
+
+    suspend fun removeTrackFromPlaylistFallback(spotifyPlaylistId: String, trackUri: String): SpotifyWriteResult =
+        withContext(Dispatchers.IO) {
+            if (isApiV1InCooldown()) return@withContext SpotifyWriteResult.RATE_LIMITED
+            val session = sessionStore.getCurrent()
+            if (session.accessToken.isBlank()) return@withContext SpotifyWriteResult.UNAUTHORIZED
+            val body = JsonObject().apply {
+                add("tracks", JsonArray().apply {
+                    add(JsonObject().apply { addProperty("uri", trackUri) })
+                })
+            }
+            val reqBuilder = Request.Builder()
+                .url("$API_BASE/playlists/$spotifyPlaylistId/tracks")
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .header("User-Agent", WEB_PLAYER_UA)
+                .header("Content-Type", "application/json")
+            if (session.clientToken.isNotBlank()) reqBuilder.header("client-token", session.clientToken)
+            runCatching {
+                httpClient.newCall(reqBuilder.delete(body.toString().toRequestBody(null)).build()).execute().use { resp ->
+                    when {
+                        resp.isSuccessful -> SpotifyWriteResult.SUCCESS
+                        resp.code == 401 -> SpotifyWriteResult.UNAUTHORIZED
+                        resp.code == 429 -> SpotifyWriteResult.RATE_LIMITED
+                        else -> SpotifyWriteResult.FAILED
+                    }
+                }
+            }.getOrDefault(SpotifyWriteResult.FAILED)
+        }
+
+    suspend fun updatePlaylistDetailsFallback(spotifyPlaylistId: String, name: String, description: String?): SpotifyWriteResult =
+        withContext(Dispatchers.IO) {
+            if (isApiV1InCooldown()) return@withContext SpotifyWriteResult.RATE_LIMITED
+            val session = sessionStore.getCurrent()
+            if (session.accessToken.isBlank()) return@withContext SpotifyWriteResult.UNAUTHORIZED
+            val body = JsonObject().apply {
+                addProperty("name", name.trim())
+                if (description != null) addProperty("description", description.trim())
+            }
+            val reqBuilder = Request.Builder()
+                .url("$API_BASE/playlists/$spotifyPlaylistId")
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .header("User-Agent", WEB_PLAYER_UA)
+                .header("Content-Type", "application/json")
+            if (session.clientToken.isNotBlank()) reqBuilder.header("client-token", session.clientToken)
+            runCatching {
+                httpClient.newCall(reqBuilder.put(body.toString().toRequestBody(null)).build()).execute().use { resp ->
+                    when {
+                        resp.isSuccessful -> SpotifyWriteResult.SUCCESS
+                        resp.code == 401 -> SpotifyWriteResult.UNAUTHORIZED
+                        resp.code == 429 -> SpotifyWriteResult.RATE_LIMITED
+                        else -> SpotifyWriteResult.FAILED
+                    }
+                }
+            }.getOrDefault(SpotifyWriteResult.FAILED)
+        }
 
     private suspend fun authedGet(url: String): JsonObject {
         val session = sessionStore.getCurrent()

@@ -56,6 +56,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -91,7 +92,9 @@ import com.kacpify.app.data.model.BrowseItem
 import com.kacpify.app.data.model.BrowseItemType
 import com.kacpify.app.data.model.LyricsResult
 import com.kacpify.app.data.model.Track
+import com.kacpify.app.data.spotify.RealSpotifyWrappedBundle
 import com.kacpify.app.data.spotify.SpotifySession
+import com.kacpify.app.data.spotify.SpotifyTimeRange
 import com.kacpify.app.data.update.AppUpdateRelease
 import com.kacpify.app.data.update.UpdateCheckResult
 import com.kacpify.app.data.update.UpdateDownloadState
@@ -278,9 +281,25 @@ private fun KacpifyMainApp(
     var showQueue by remember { mutableStateOf(false) }
     var showProfileDrawer by remember { mutableStateOf(false) }
     var showWrapped by remember { mutableStateOf(false) }
+    var wrappedRange by remember { mutableStateOf(SpotifyTimeRange.LONG_TERM) }
+    val wrappedBundles = remember(session.userId) { mutableStateMapOf<SpotifyTimeRange, RealSpotifyWrappedBundle>() }
+    var isLoadingWrapped by remember { mutableStateOf(false) }
+
+    LaunchedEffect(showWrapped, wrappedRange, session.accessToken) {
+        if (!showWrapped || !session.isLoggedIn) return@LaunchedEffect
+        if (wrappedRange in wrappedBundles) return@LaunchedEffect
+        isLoadingWrapped = true
+        val fetched = runCatching { repository.fetchRealSpotifyWrapped(wrappedRange) }.getOrNull()
+        if (fetched != null && fetched.isFromRealSpotify) {
+            wrappedBundles[wrappedRange] = fetched
+        }
+        isLoadingWrapped = false
+    }
 
     var menuTrack by remember { mutableStateOf<Track?>(null) }
     var menuLocalPlaylistId by remember { mutableStateOf<Long?>(null) }
+    var menuSpotifyPlaylistId by remember { mutableStateOf<String?>(null) }
+    var collectionRefreshTick by remember { mutableIntStateOf(0) }
     var addToPlaylistTrack by remember { mutableStateOf<Track?>(null) }
 
     // In-app GitHub Releases auto-updater state
@@ -319,12 +338,14 @@ private fun KacpifyMainApp(
         while (isActive) {
             delay(15_000L)
             val outcome = repository.syncSpotifyLikesFast(force = false, minIntervalMs = 12_000L)
-            if (outcome != null && (outcome.addedFromSpotify > 0 || outcome.removedFromSpotify > 0)) {
+            if (outcome != null && (outcome.addedFromSpotify > 0 || outcome.removedFromSpotify > 0 || outcome.collectionsChanged > 0)) {
                 val msg = buildString {
                     append("Synced with Spotify: ")
-                    if (outcome.addedFromSpotify > 0) append("+${outcome.addedFromSpotify} liked")
-                    if (outcome.addedFromSpotify > 0 && outcome.removedFromSpotify > 0) append(", ")
-                    if (outcome.removedFromSpotify > 0) append("-${outcome.removedFromSpotify} removed")
+                    val parts = mutableListOf<String>()
+                    if (outcome.addedFromSpotify > 0) parts.add("+${outcome.addedFromSpotify} liked")
+                    if (outcome.removedFromSpotify > 0) parts.add("-${outcome.removedFromSpotify} removed")
+                    if (outcome.collectionsChanged > 0) parts.add("${outcome.collectionsChanged} library updates")
+                    append(parts.joinToString(", "))
                 }
                 showToast(msg)
             }
@@ -341,12 +362,14 @@ private fun KacpifyMainApp(
                 if (session.isLoggedIn) {
                     scope.launch {
                         val outcome = repository.syncSpotifyLikesFast(force = false, minIntervalMs = 1_500L)
-                        if (outcome != null && (outcome.addedFromSpotify > 0 || outcome.removedFromSpotify > 0)) {
+                        if (outcome != null && (outcome.addedFromSpotify > 0 || outcome.removedFromSpotify > 0 || outcome.collectionsChanged > 0)) {
                             val msg = buildString {
                                 append("Synced with Spotify: ")
-                                if (outcome.addedFromSpotify > 0) append("+${outcome.addedFromSpotify} liked")
-                                if (outcome.addedFromSpotify > 0 && outcome.removedFromSpotify > 0) append(", ")
-                                if (outcome.removedFromSpotify > 0) append("-${outcome.removedFromSpotify} removed")
+                                val parts = mutableListOf<String>()
+                                if (outcome.addedFromSpotify > 0) parts.add("+${outcome.addedFromSpotify} liked")
+                                if (outcome.removedFromSpotify > 0) parts.add("-${outcome.removedFromSpotify} removed")
+                                if (outcome.collectionsChanged > 0) parts.add("${outcome.collectionsChanged} library updates")
+                                append(parts.joinToString(", "))
                             }
                             showToast(msg)
                         }
@@ -416,7 +439,7 @@ private fun KacpifyMainApp(
                     // Fallback to silent WebView refresh if token silently went stale
                     triggerTokenRefresh()
                 } else {
-                    showToast("Synced ${sum.playlistsSynced} playlists & ${sum.likedSongsSynced} Liked Songs")
+                    showToast("Synced ${sum.playlistsSynced} playlists, ${sum.likedSongsSynced} likes & ${sum.artistsSynced} follows")
                 }
             }
         }
@@ -482,10 +505,10 @@ private fun KacpifyMainApp(
 
     fun shareWrapped(stats: WrappedStats) {
         val summaryText = buildString {
-            appendLine("My 2026 Kacpify Wrapped")
-            appendLine("Minutes Listened: %,d".format(stats.totalMinutes))
-            appendLine("Sound Aura: ${stats.soundAura}")
-            stats.topArtists.firstOrNull()?.let { appendLine("Top Artist: ${it.first}") }
+            appendLine(if (stats.isFromRealSpotify) "My Spotify Wrapped (${stats.timeRangeLabel}) on Kacpify" else "My 2026 Kacpify Wrapped")
+            if (stats.totalMinutes > 0) appendLine("Kacpify Minutes: %,d".format(stats.totalMinutes))
+            appendLine("Top Genre: ${stats.topGenre}")
+            stats.topArtists.firstOrNull()?.let { appendLine("Top Artist: ${it.name}") }
             stats.topTracks.firstOrNull()?.let { appendLine("Top Song: ${it.title} — ${it.artist}") }
         }
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -578,7 +601,7 @@ private fun KacpifyMainApp(
                                     repository.saveHarvestedSpotifyData(auth.harvestedData)
                                 }
                                 if (sum.playlistsSynced > 0 || sum.likedSongsSynced > 0) {
-                                    showToast("Synced ${sum.playlistsSynced} playlists & ${sum.likedSongsSynced} Liked Songs")
+                                    showToast("Synced ${sum.playlistsSynced} playlists, ${sum.likedSongsSynced} likes & ${sum.artistsSynced} follows")
                                 }
                             }
                         }
@@ -671,6 +694,7 @@ private fun KacpifyMainApp(
                                     onTrackMoreClick = { t ->
                                         menuTrack = t
                                         menuLocalPlaylistId = null
+                                        menuSpotifyPlaylistId = null
                                     }
                                 )
                             }
@@ -691,6 +715,7 @@ private fun KacpifyMainApp(
                                     onTrackMoreClick = { t ->
                                         menuTrack = t
                                         menuLocalPlaylistId = null
+                                        menuSpotifyPlaylistId = null
                                     }
                                 )
                             }
@@ -716,9 +741,11 @@ private fun KacpifyMainApp(
                                     onOpenArtist = { id -> navController.navigate(Routes.artist(id)) },
                                     onOpenProfileDrawer = { showProfileDrawer = true },
                                     onPlayTrack = { track, queue, ctx -> playerController.playTrack(track, queue, ctx) },
+                                    onShowToast = ::showToast,
                                     onTrackMoreClick = { t ->
                                         menuTrack = t
                                         menuLocalPlaylistId = null
+                                        menuSpotifyPlaylistId = null
                                     }
                                 )
                             }
@@ -741,10 +768,12 @@ private fun KacpifyMainApp(
                                         showToast("Downloading ${tracks.size} songs offline")
                                     },
                                     onSyncLikedSongs = ::performSyncSpotify,
+                                    onShowToast = ::showToast,
                                     onArtistClick = { id -> navController.navigate(Routes.artist(id)) },
-                                    onTrackMoreClick = { t, plId ->
+                                    onTrackMoreClick = { t, plId, spPlId ->
                                         menuTrack = t
                                         menuLocalPlaylistId = plId
+                                        menuSpotifyPlaylistId = spPlId
                                     }
                                 )
                             }
@@ -763,10 +792,12 @@ private fun KacpifyMainApp(
                                     onPlayTracks = { tracks, idx, ctx, shuf -> playerController.playQueue(tracks, idx, ctx, shuf) },
                                     onTogglePlayPause = { playerController.togglePlayPause() },
                                     onDownloadAll = {},
+                                    onShowToast = ::showToast,
                                     onArtistClick = { id -> navController.navigate(Routes.artist(id)) },
-                                    onTrackMoreClick = { t, plId ->
+                                    onTrackMoreClick = { t, plId, spPlId ->
                                         menuTrack = t
                                         menuLocalPlaylistId = plId
+                                        menuSpotifyPlaylistId = spPlId
                                     }
                                 )
                             }
@@ -785,6 +816,7 @@ private fun KacpifyMainApp(
                                     downloadedTrackIds = downloadedTrackIds,
                                     activeDownloads = activeDownloads,
                                     bottomContentPadding = bottomContentPadding,
+                                    refreshTick = collectionRefreshTick,
                                     onBack = { navController.popBackStack() },
                                     onPlayTracks = { tracks, idx, ctx, shuf -> playerController.playQueue(tracks, idx, ctx, shuf) },
                                     onTogglePlayPause = { playerController.togglePlayPause() },
@@ -792,10 +824,12 @@ private fun KacpifyMainApp(
                                         downloadManager.downloadTracks(tracks)
                                         showToast("Downloading ${tracks.size} songs offline")
                                     },
+                                    onShowToast = ::showToast,
                                     onArtistClick = { id -> navController.navigate(Routes.artist(id)) },
-                                    onTrackMoreClick = { t, plId ->
+                                    onTrackMoreClick = { t, plId, spPlId ->
                                         menuTrack = t
                                         menuLocalPlaylistId = plId
+                                        menuSpotifyPlaylistId = spPlId
                                     }
                                 )
                             }
@@ -821,10 +855,12 @@ private fun KacpifyMainApp(
                                         downloadManager.downloadTracks(tracks)
                                         showToast("Downloading ${tracks.size} songs offline")
                                     },
+                                    onShowToast = ::showToast,
                                     onArtistClick = { id -> navController.navigate(Routes.artist(id)) },
-                                    onTrackMoreClick = { t, plId ->
+                                    onTrackMoreClick = { t, plId, spPlId ->
                                         menuTrack = t
                                         menuLocalPlaylistId = plId
+                                        menuSpotifyPlaylistId = spPlId
                                     }
                                 )
                             }
@@ -845,9 +881,11 @@ private fun KacpifyMainApp(
                                     onBack = { navController.popBackStack() },
                                     onPlayTracks = { tracks, idx, ctx, shuf -> playerController.playQueue(tracks, idx, ctx, shuf) },
                                     onOpenBrowseItem = ::openBrowseItem,
+                                    onShowToast = ::showToast,
                                     onTrackMoreClick = { t ->
                                         menuTrack = t
                                         menuLocalPlaylistId = null
+                                        menuSpotifyPlaylistId = null
                                     }
                                 )
                             }
@@ -953,31 +991,43 @@ private fun KacpifyMainApp(
                 exit = fadeOut(tween(200)) + slideOutVertically(tween(240)) { it / 5 } + scaleOut(tween(200), targetScale = 0.94f)
             ) {
                 BackHandler(enabled = showWrapped) { showWrapped = false }
-                val wrappedStats = remember(session, mostPlayed, likedTracks, recentlyPlayed, totalPlayCount, totalListeningMs) {
+                val activeRealBundle = wrappedBundles[wrappedRange]
+                val wrappedStats = remember(session, mostPlayed, likedTracks, recentlyPlayed, totalPlayCount, totalListeningMs, activeRealBundle, wrappedRange) {
                     buildWrappedStats(
                         session = session,
                         mostPlayed = mostPlayed,
                         likedTracks = likedTracks,
                         recentlyPlayed = recentlyPlayed,
                         totalPlayCount = totalPlayCount,
-                        totalListeningMs = totalListeningMs
+                        totalListeningMs = totalListeningMs,
+                        realSpotify = activeRealBundle
                     )
                 }
                 WrappedStoryScreen(
                     stats = wrappedStats,
                     session = session,
+                    selectedRange = wrappedRange,
+                    isLoadingSpotify = isLoadingWrapped,
+                    onSelectRange = { wrappedRange = it },
                     onClose = { showWrapped = false },
                     onPlayTopTracks = { tracks, idx ->
                         showWrapped = false
                         playerController.playQueue(tracks, idx, "2026 Wrapped", false)
                         showNowPlaying = true
                     },
-                    onSaveTopSongsPlaylist = { tracks ->
+                    onSaveTopSongsPlaylist = { tracks, playlistTitle ->
                         scope.launch {
-                            val newId = repository.createWrappedPlaylist(tracks)
+                            showToast("Saving \"$playlistTitle\" to Spotify...")
+                            val spPlId = repository.createWrappedSpotifyPlaylist(tracks, title = playlistTitle)
                             showWrapped = false
-                            navController.navigate(Routes.localPlaylist(newId))
-                            showToast("Saved 'Your Top Songs 2026' to Your Library")
+                            if (spPlId != null) {
+                                navController.navigate(Routes.collection(spPlId))
+                                showToast("Saved \"$playlistTitle\" to Kacpify & Spotify")
+                            } else {
+                                val newId = repository.createWrappedPlaylist(tracks)
+                                navController.navigate(Routes.localPlaylist(newId))
+                                showToast("Saved \"$playlistTitle\" to local Library")
+                            }
                         }
                     },
                     onShareSummary = ::shareWrapped
@@ -1041,6 +1091,7 @@ private fun KacpifyMainApp(
                         onOpenTrackMenu = { t ->
                             menuTrack = t
                             menuLocalPlaylistId = null
+                            menuSpotifyPlaylistId = null
                         },
                         onArtistClick = { artistId ->
                             showNowPlaying = false
@@ -1116,6 +1167,31 @@ private fun KacpifyMainApp(
 
                 menuTrack?.let { track ->
                     val plIdForRemove = menuLocalPlaylistId
+                    val spPlIdForRemove = menuSpotifyPlaylistId
+                    val removeCallback: (() -> Unit)? = when {
+                        plIdForRemove != null -> {
+                            {
+                                scope.launch {
+                                    repository.removeTrackFromPlaylist(plIdForRemove, track.id)
+                                    showToast("Removed from playlist")
+                                }
+                            }
+                        }
+                        spPlIdForRemove != null -> {
+                            {
+                                scope.launch {
+                                    val ok = repository.removeTrackFromSpotifyPlaylist(spPlIdForRemove, track)
+                                    if (ok) {
+                                        collectionRefreshTick++
+                                        showToast("Removed \"${track.title}\" from Spotify playlist")
+                                    } else {
+                                        showToast("Couldn't remove song (only your own playlists can be edited)")
+                                    }
+                                }
+                            }
+                        }
+                        else -> null
+                    }
                     TrackOptionsBottomSheet(
                         track = track,
                         isLiked = track.id in likedTrackIds,
@@ -1171,33 +1247,47 @@ private fun KacpifyMainApp(
                                 navController.navigate(Routes.collection(albumId))
                             }
                         },
-                        onRemoveFromPlaylist = plIdForRemove?.let { pid ->
-                            {
-                                scope.launch {
-                                    repository.removeTrackFromPlaylist(pid, track.id)
-                                    showToast("Removed from playlist")
-                                }
-                            }
-                        },
+                        onRemoveFromPlaylist = removeCallback,
                         onShare = { shareTrack(track) }
                     )
                 }
 
                 addToPlaylistTrack?.let { track ->
+                    val spotifyPlaylists = remember(savedCollections) {
+                        savedCollections.filter { it.type == "PLAYLIST" && it.id.startsWith("sp_pl:") }
+                    }
                     AddToPlaylistBottomSheet(
                         playlists = playlists,
+                        spotifyPlaylists = spotifyPlaylists,
                         onDismiss = { addToPlaylistTrack = null },
                         onSelectPlaylist = { playlistId ->
                             scope.launch {
                                 repository.addTrackToPlaylist(playlistId, track)
-                                showToast("Added to playlist")
+                                showToast("Added to local playlist")
+                            }
+                        },
+                        onSelectSpotifyPlaylist = { spPlaylist ->
+                            scope.launch {
+                                val ok = repository.addTrackToSpotifyPlaylist(spPlaylist.id, track)
+                                if (ok) {
+                                    collectionRefreshTick++
+                                    showToast("Added \"${track.title}\" to \"${spPlaylist.title}\" on Spotify")
+                                } else {
+                                    showToast("Couldn't add to \"${spPlaylist.title}\" (check playlist permissions)")
+                                }
                             }
                         },
                         onCreatePlaylist = { name ->
                             scope.launch {
-                                val newId = repository.createPlaylist(name)
-                                repository.addTrackToPlaylist(newId, track)
-                                showToast("Created \"$name\" and added song")
+                                val spPlId = repository.createSpotifyPlaylist(name, initialTracks = listOf(track))
+                                if (spPlId != null) {
+                                    collectionRefreshTick++
+                                    showToast("Created \"$name\" on Spotify & added song")
+                                } else {
+                                    val newId = repository.createPlaylist(name)
+                                    repository.addTrackToPlaylist(newId, track)
+                                    showToast("Created local playlist \"$name\" and added song")
+                                }
                             }
                         }
                     )

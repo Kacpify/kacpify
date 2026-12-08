@@ -98,6 +98,9 @@ interface KacpifyDao {
     @Query("UPDATE tracks SET playCount = playCount + 1, lastPlayedAt = :playedAt WHERE id = :trackId")
     suspend fun recordPlay(trackId: String, playedAt: Long)
 
+    @Query("UPDATE tracks SET lastPlayedAt = COALESCE(lastPlayedAt, :playedAt) WHERE id = :trackId")
+    suspend fun seedLastPlayedAtIfMissing(trackId: String, playedAt: Long)
+
     @Query("UPDATE tracks SET localFilePath = :path, downloadedAt = :downloadedAt, audioCodec = :codec, audioBitrate = :bitrate WHERE id = :trackId")
     suspend fun setDownloadInfo(
         trackId: String,
