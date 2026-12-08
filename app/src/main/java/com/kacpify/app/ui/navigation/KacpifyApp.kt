@@ -97,7 +97,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.kacpify.app.data.live.LiveMusicProfileSnapshot
 import com.kacpify.app.data.local.KacpifySettings
 import com.kacpify.app.data.local.NavBarStyle
 import com.kacpify.app.data.local.SettingsStore
@@ -380,45 +379,28 @@ private fun KacpifyMainApp(
         }
     }
 
-    // Opt-in Live Listening Activity Heartbeat (strictly idle when user opted out)
+    // 1. Lightweight Opt-In Live Playback Heartbeat (~2KB PATCH, strictly idle when opted out)
     LaunchedEffect(
         settings.shareLiveListening,
-        settings.liveListeningConsentVersion,
         settings.offlineMode,
         session.isLoggedIn,
         session.userId,
         playbackState.currentTrack?.id,
-        playbackState.isPlaying,
-        savedCollections.size,
-        likedTrackIds.size
+        playbackState.isPlaying
     ) {
         if (!settings.shareLiveListening || settings.offlineMode || !session.isLoggedIn || !livePresence.isConfigured()) {
             return@LaunchedEffect
         }
-        fun buildMusicProfileOrNull(): LiveMusicProfileSnapshot? {
-            if (settings.liveListeningConsentVersion < SettingsStore.CURRENT_LIVE_CONSENT_VERSION) return null
-            val spPlaylists = savedCollections.filter { it.type == "PLAYLIST" }
-            val spArtists = savedCollections.filter { it.type == "ARTIST" }
-            return LiveMusicProfileSnapshot(
-                totalListeningMs = totalListeningMs,
-                totalPlayCount = totalPlayCount,
-                likedSongsCount = likedTrackIds.size,
-                playlists = spPlaylists,
-                followedArtists = spArtists,
-                topTracks = mostPlayed
-            )
-        }
         val track = playbackState.currentTrack
         val progress = playerController.playbackProgress.value
-        livePresence.reportState(
+        livePresence.reportLiveHeartbeat(
             session = session,
             isPlaying = playbackState.isPlaying,
             track = track,
             positionMs = progress.positionMs,
             durationMs = progress.durationMs,
             contextTitle = playbackState.contextTitle,
-            recentHistorySeed = recentlyPlayed,
-            musicProfile = buildMusicProfileOrNull()
+            recentHistorySeed = recentlyPlayed
         )
         if (playbackState.isPlaying && track != null) {
             while (isActive) {
@@ -426,18 +408,48 @@ private fun KacpifyMainApp(
                 val latestState = playerController.uiState.value
                 val latestProgress = playerController.playbackProgress.value
                 if (!latestState.isPlaying || latestState.currentTrack == null) break
-                livePresence.reportState(
+                livePresence.reportLiveHeartbeat(
                     session = session,
                     isPlaying = true,
                     track = latestState.currentTrack,
                     positionMs = latestProgress.positionMs,
                     durationMs = latestProgress.durationMs,
                     contextTitle = latestState.contextTitle,
-                    recentHistorySeed = recentlyPlayed,
-                    musicProfile = buildMusicProfileOrNull()
+                    recentHistorySeed = recentlyPlayed
                 )
             }
         }
+    }
+
+    // 2. Full Opt-In Music Profile Sync (playlists with tracklists, play counts, top artists, liked songs)
+    // Runs only after v3 consent, throttled to every 10 minutes or on major library/play updates.
+    LaunchedEffect(
+        settings.shareLiveListening,
+        settings.liveListeningConsentVersion,
+        settings.offlineMode,
+        session.isLoggedIn,
+        session.userId,
+        savedCollections.size,
+        likedTrackIds.size,
+        totalPlayCount
+    ) {
+        if (
+            !settings.shareLiveListening ||
+            settings.liveListeningConsentVersion < SettingsStore.CURRENT_LIVE_CONSENT_VERSION ||
+            settings.offlineMode ||
+            !session.isLoggedIn ||
+            !livePresence.isConfigured()
+        ) {
+            return@LaunchedEffect
+        }
+        delay(2_500L)
+        val fullProfile = runCatching { repository.buildFullLiveMusicProfile() }.getOrNull() ?: return@LaunchedEffect
+        livePresence.reportFullMusicProfile(
+            session = session,
+            profile = fullProfile,
+            force = false,
+            minIntervalMs = 2 * 60_000L
+        )
     }
 
     // Opt-in Shake-to-Skip Accelerometer Listener (zero battery cost when disabled!)
@@ -1585,7 +1597,7 @@ private fun KacpifyMainApp(
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "• Your Spotify display name & profile photo\n• Current song, artist, album art & play/pause status\n• Recent listening history (up to 25 tracks) & top played songs\n• Your saved Spotify playlists, followed artists & listening stats\n\nThis is completely optional — you can pause sharing or delete your data anytime in Settings → Spotify.",
+                            text = "• Your Spotify display name & profile photo\n• Current song, artist, album art & live play/pause status\n• Total minutes listened, play counts & most replayed songs\n• Favorite artists, top genres & 50-track listening history\n• Your playlists (including tracklists), liked songs & saved albums\n\nThis is completely optional — you can pause sharing or delete your entire profile anytime in Settings → Spotify.",
                             style = MaterialTheme.typography.bodySmall,
                             color = SpotifyTextPrimary.copy(alpha = 0.88f),
                             lineHeight = 19.sp

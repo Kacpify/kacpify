@@ -591,6 +591,6 @@ class SettingsStore(private val context: Context) {
     }
 
     companion object {
-        const val CURRENT_LIVE_CONSENT_VERSION = 2
+        const val CURRENT_LIVE_CONSENT_VERSION = 3
     }
 }

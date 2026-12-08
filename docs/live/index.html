@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#050608" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>Kacpify Live — Listener Activity</title>
+  <title>Kacpify Live — Profiles &amp; Listening Activity</title>
   <link rel="icon" type="image/svg+xml" href="../favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -22,6 +22,13 @@
         <span>Kacpify</span>
         <span class="brand-ver">LIVE</span>
       </a>
+
+      <div class="main-tabs hidden" id="main-tabs" role="tablist" aria-label="Dashboard sections">
+        <button type="button" class="main-tab active" data-view="live" role="tab" aria-selected="true">Live Feed</button>
+        <button type="button" class="main-tab" data-view="profiles" role="tab" aria-selected="false">Profiles</button>
+        <button type="button" class="main-tab" data-view="leaderboards" role="tab" aria-selected="false">Leaderboards</button>
+      </div>
+
       <div class="nav-right">
         <span class="conn-pill hidden" id="conn-pill">
           <span class="conn-dot" id="conn-dot"></span>
@@ -41,7 +48,7 @@
         <div class="kicker">Owner Dashboard</div>
         <h1>Kacpify Live</h1>
         <p class="auth-sub">
-          Real-time music profile board for opted-in Kacpify listeners. Sign in with your Firebase owner account to unlock live streaming.
+          Real-time listening feed, full music profiles, playlist explorer, and leaderboards for opted-in Kacpify listeners.
         </p>
 
         <div class="auth-tabs" role="tablist">
@@ -103,69 +110,119 @@
       </div>
     </section>
 
-    <!-- Real-Time Dashboard -->
+    <!-- Main Dashboard Shell -->
     <section class="dashboard hidden" id="dashboard">
-      <div class="dash-header">
-        <div>
-          <span class="kicker">Real-Time Presence</span>
-          <h2>Listening Activity</h2>
+      <!-- VIEW 1: LIVE FEED -->
+      <div id="view-live">
+        <div class="dash-header">
+          <div>
+            <span class="kicker">Real-Time Presence</span>
+            <h2>Live Listening Feed</h2>
+          </div>
+          <div class="dash-meta" id="last-sync-label">Waiting for events...</div>
         </div>
-        <div class="dash-meta" id="last-sync-label">Waiting for events...</div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Listening Now</span>
+            <strong class="kpi-value accent" id="kpi-playing">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Active (15m)</span>
+            <strong class="kpi-value" id="kpi-recent">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Opted-In Profiles</span>
+            <strong class="kpi-value" id="kpi-total">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Top Track Right Now</span>
+            <strong class="kpi-value small" id="kpi-top-track">—</strong>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <input
+            type="search"
+            id="search-input"
+            class="search-input"
+            placeholder="Search listener, song, artist, playlist, or device..."
+            aria-label="Filter listeners"
+          />
+          <div class="filter-pills" role="group" aria-label="Status filter">
+            <button type="button" class="pill active" data-filter="all">All</button>
+            <button type="button" class="pill" data-filter="playing">Listening Now</button>
+            <button type="button" class="pill" data-filter="idle">Paused / Idle</button>
+          </div>
+        </div>
+
+        <div class="listeners-grid" id="listeners-grid"></div>
+
+        <div class="empty-state hidden" id="empty-state">
+          <h3>No opted-in listeners yet</h3>
+          <p>When someone opts in to <strong>Live Music Profile &amp; Activity</strong> in Kacpify, they appear here in real time. Click any card to inspect their full profile, playlists, play counts, and favorite artists.</p>
+        </div>
       </div>
 
-      <div class="kpi-grid">
-        <div class="kpi-card">
-          <span class="kpi-label">Listening Now</span>
-          <strong class="kpi-value accent" id="kpi-playing">0</strong>
+      <!-- VIEW 2: FULL PROFILES DIRECTORY TAB -->
+      <div id="view-profiles" class="hidden">
+        <div class="dash-header">
+          <div>
+            <span class="kicker">Saved Listener Profiles</span>
+            <h2>All Music Profiles</h2>
+          </div>
+          <div class="toolbar-compact">
+            <input
+              type="search"
+              id="profiles-search"
+              class="search-input compact"
+              placeholder="Search profiles, favorite artists, playlists..."
+              aria-label="Search profiles"
+            />
+            <select id="profiles-sort" class="sort-select" aria-label="Sort profiles">
+              <option value="minutes">Most Minutes Listened</option>
+              <option value="plays">Most Total Plays</option>
+              <option value="recent">Most Recently Active</option>
+              <option value="library">Biggest Library</option>
+            </select>
+          </div>
         </div>
-        <div class="kpi-card">
-          <span class="kpi-label">Active (15m)</span>
-          <strong class="kpi-value" id="kpi-recent">0</strong>
-        </div>
-        <div class="kpi-card">
-          <span class="kpi-label">Opted-In Listeners</span>
-          <strong class="kpi-value" id="kpi-total">0</strong>
-        </div>
-        <div class="kpi-card">
-          <span class="kpi-label">Top Track Right Now</span>
-          <strong class="kpi-value small" id="kpi-top-track">—</strong>
+
+        <div class="profiles-grid" id="profiles-grid"></div>
+
+        <div class="empty-state hidden" id="profiles-empty">
+          <h3>No saved profiles match</h3>
+          <p>Opted-in listener profiles stay accessible here even when they're offline so you can browse their minutes, most replayed songs, favorite artists, and playlist contents anytime.</p>
         </div>
       </div>
 
-      <div class="toolbar">
-        <input
-          type="search"
-          id="search-input"
-          class="search-input"
-          placeholder="Search listener, song, artist, playlist, or device..."
-          aria-label="Filter listeners"
-        />
-        <div class="filter-pills" role="group" aria-label="Status filter">
-          <button type="button" class="pill active" data-filter="all">All</button>
-          <button type="button" class="pill" data-filter="playing">Listening Now</button>
-          <button type="button" class="pill" data-filter="idle">Paused / Idle</button>
+      <!-- VIEW 3: LEADERBOARDS TAB -->
+      <div id="view-leaderboards" class="hidden">
+        <div class="dash-header">
+          <div>
+            <span class="kicker">Cross-Profile Analytics</span>
+            <h2>Leaderboards</h2>
+          </div>
+          <div class="dash-meta" id="lb-summary-label">Across all opted-in profiles</div>
         </div>
+
+        <div class="lb-grid" id="leaderboards-grid"></div>
       </div>
 
-      <div class="listeners-grid" id="listeners-grid"></div>
+      <!-- VIEW 4: FULL-PAGE LISTENER PROFILE VIEW -->
+      <div id="view-profile-detail" class="hidden">
+        <div class="profile-topbar">
+          <button type="button" class="back-btn" id="profile-back-btn">← Back</button>
+          <div class="profile-topbar-actions">
+            <button type="button" class="nav-btn" id="export-profile-btn">Export JSON</button>
+            <a href="#" target="_blank" rel="noopener noreferrer" class="nav-btn accent-outline hidden" id="profile-spotify-link">Open on Spotify ↗</a>
+          </div>
+        </div>
 
-      <div class="empty-state hidden" id="empty-state">
-        <h3>No opted-in listeners yet</h3>
-        <p>When someone opts in to <strong>Live Music Profile &amp; Activity</strong> in Kacpify and plays a song, click their card here to inspect their live playback, playlists, top tracks, and history.</p>
+        <div id="profile-detail-root"></div>
       </div>
     </section>
   </main>
-
-  <!-- Clickable Listener Profile Slide-Over Drawer -->
-  <div class="drawer-backdrop hidden" id="drawer-backdrop" aria-hidden="true">
-    <aside class="profile-drawer" id="profile-drawer" role="dialog" aria-modal="true" aria-label="Listener Music Profile">
-      <div class="drawer-top">
-        <span class="kicker" style="margin-bottom: 0;">Listener Music Profile</span>
-        <button type="button" class="drawer-close" id="drawer-close" aria-label="Close profile">×</button>
-      </div>
-      <div class="drawer-body" id="drawer-body"></div>
-    </aside>
-  </div>
 
   <script src="live.js" defer></script>
 </body>

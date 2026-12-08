@@ -1,5 +1,12 @@
 package com.kacpify.app.data.repository
 
+import com.kacpify.app.data.live.LiveFullMusicProfileSnapshot
+import com.kacpify.app.data.live.LiveLikedSongSnapshot
+import com.kacpify.app.data.live.LivePlaylistTrackSnapshot
+import com.kacpify.app.data.live.LivePlaylistWithTracksSnapshot
+import com.kacpify.app.data.live.LiveReplayedTrackSnapshot
+import com.kacpify.app.data.live.LiveTopArtistSnapshot
+import com.kacpify.app.data.live.RecentPlayedSnapshot
 import com.kacpify.app.data.local.KacpifyDao
 import com.kacpify.app.data.local.PlaylistEntity
 import com.kacpify.app.data.local.PlaylistSummary
@@ -617,6 +624,227 @@ class MusicRepository(
     suspend fun clearSearchHistory() = dao.clearSearchHistory()
     suspend fun clearPlayHistory() = dao.clearPlayHistory()
     suspend fun clearStudioMatchCache() = dao.clearTrackMatches()
+
+    private var livePlaylistTracksCacheAtMs: Long = 0L
+    private var livePlaylistTracksCache: Map<String, CollectionDetail> = emptyMap()
+
+    /**
+     * Builds the complete opted-in Kacpify Live Music Profile snapshot (stats, most replayed songs with
+     * play counts & minutes, favorite artists & genres, playlists with tracklists, liked songs,
+     * saved albums, followed artists, and 50-track listening history).
+     */
+    suspend fun buildFullLiveMusicProfile(
+        maxPlaylistsWithTracks: Int = 12,
+        maxTracksPerPlaylist: Int = 40
+    ): LiveFullMusicProfileSnapshot = coroutineScope {
+        val nowMs = System.currentTimeMillis()
+        val useCachedPlaylists = (nowMs - livePlaylistTracksCacheAtMs) < 15 * 60_000L && livePlaylistTracksCache.isNotEmpty()
+        val totalListeningMs = dao.getTotalListeningMsOnce()
+        val totalPlayCount = dao.getTotalPlayCountOnce()
+        val uniquePlayed = dao.getUniquePlayedTrackCountOnce()
+        val likedCount = dao.getLikedTrackIdsOnce().size
+        val likedEntities = dao.getLikedTracksOnce(50)
+        val mostPlayedEntities = dao.getMostPlayedTrackEntitiesOnce(40)
+        val recentEntities = dao.getRecentlyPlayedTrackEntitiesOnce(50)
+        val savedCollections = dao.getSavedCollectionsOnce()
+        val localPlaylists = dao.getPlaylistsOnce()
+
+        val savedPlaylists = savedCollections.filter { it.type == "PLAYLIST" }
+        val savedArtists = savedCollections.filter { it.type == "ARTIST" }
+        val savedAlbums = savedCollections.filter { it.type == "ALBUM" }
+
+        val wrappedDef = async {
+            runCatching { fetchRealSpotifyWrapped(SpotifyTimeRange.LONG_TERM) }.getOrNull()
+        }
+
+        // Enrich up to 12 Spotify playlists with their tracklists in bounded parallelism (15m memory cache)
+        val sem = Semaphore(4)
+        val freshDetails = java.util.concurrent.ConcurrentHashMap<String, CollectionDetail>()
+        val enrichedSpotifyPlaylists = savedPlaylists.take(25).mapIndexed { idx, pl ->
+            async {
+                val spId = pl.id.removePrefix(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX)
+                val cached = if (useCachedPlaylists) livePlaylistTracksCache[pl.id] else null
+                val detail = cached ?: if (idx < maxPlaylistsWithTracks && pl.id.startsWith(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX)) {
+                    sem.withPermit {
+                        runCatching {
+                            pathfinder.fetchPlaylist(spId, pl.id)?.takeIf { it.tracks.isNotEmpty() }
+                                ?: spotifyApi.fetchPlaylistDetail(pl.id)
+                        }.getOrNull()
+                    }
+                } else null
+                if (detail != null) freshDetails[pl.id] = detail
+                val tracks = detail?.tracks.orEmpty().take(maxTracksPerPlaylist).map { t ->
+                    LivePlaylistTrackSnapshot(
+                        id = t.id,
+                        spotifyId = t.spotifyId.orEmpty(),
+                        title = t.title,
+                        artist = t.artist,
+                        album = t.album.orEmpty(),
+                        durationMs = t.durationMs,
+                        thumbnailUrl = t.thumbnailUrl
+                    )
+                }
+                LivePlaylistWithTracksSnapshot(
+                    id = pl.id,
+                    spotifyId = if (pl.id.startsWith(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX)) spId else "",
+                    title = pl.title,
+                    subtitle = detail?.subtitle?.ifBlank { pl.subtitle } ?: pl.subtitle,
+                    thumbnailUrl = detail?.thumbnailUrl?.ifBlank { pl.thumbnailUrl } ?: pl.thumbnailUrl,
+                    totalTrackCount = detail?.tracks?.size ?: tracks.size,
+                    tracks = tracks
+                )
+            }
+        }.awaitAll()
+        if (freshDetails.isNotEmpty()) {
+            livePlaylistTracksCache = freshDetails.toMap()
+            livePlaylistTracksCacheAtMs = nowMs
+        }
+
+        val localPlSnapshots = localPlaylists.take(10).map { pl ->
+            val lTracks = dao.getLocalPlaylistTracksOnce(pl.id)
+            LivePlaylistWithTracksSnapshot(
+                id = "local_${pl.id}",
+                spotifyId = "",
+                title = pl.name,
+                subtitle = pl.description.ifBlank { "Local Playlist • ${lTracks.size} songs" },
+                thumbnailUrl = lTracks.firstOrNull { it.thumbnailUrl.isNotBlank() }?.thumbnailUrl.orEmpty(),
+                totalTrackCount = lTracks.size,
+                tracks = lTracks.take(maxTracksPerPlaylist).map { t ->
+                    LivePlaylistTrackSnapshot(
+                        id = t.id,
+                        spotifyId = t.spotifyId.orEmpty(),
+                        title = t.title,
+                        artist = t.artist,
+                        album = t.album.orEmpty(),
+                        durationMs = t.durationMs,
+                        thumbnailUrl = t.thumbnailUrl
+                    )
+                }
+            )
+        }
+
+        val allPlaylists = (enrichedSpotifyPlaylists + localPlSnapshots).take(25)
+
+        val mostReplayed = mostPlayedEntities.take(25).map { e ->
+            val dur = if (e.durationMs > 0L) e.durationMs else 195_000L
+            LiveReplayedTrackSnapshot(
+                trackId = e.id,
+                spotifyId = e.spotifyId.orEmpty(),
+                title = e.title,
+                artist = e.artist,
+                album = e.album.orEmpty(),
+                thumbnailUrl = e.thumbnailUrl,
+                durationMs = e.durationMs,
+                playCount = e.playCount,
+                minutesSpent = (e.playCount.toLong() * dur) / 60_000L,
+                lastPlayedAtMs = e.lastPlayedAt ?: 0L
+            )
+        }
+
+        // Aggregate favorite artists from local play counts + Real Spotify Wrapped
+        val followedByName = savedArtists.associateBy { it.title.trim().lowercase() }
+        val artistAgg = LinkedHashMap<String, LiveTopArtistSnapshot>()
+        mostPlayedEntities.forEach { e ->
+            val primaryArtist = e.artist.split(",", "&", " feat.", " ft.").firstOrNull()?.trim().orEmpty()
+            if (primaryArtist.isBlank() || primaryArtist.equals("Unknown Artist", true)) return@forEach
+            val key = primaryArtist.lowercase()
+            val dur = if (e.durationMs > 0L) e.durationMs else 195_000L
+            val addMin = (e.playCount.toLong() * dur) / 60_000L
+            val prev = artistAgg[key]
+            val followed = followedByName[key]
+            artistAgg[key] = if (prev == null) {
+                LiveTopArtistSnapshot(
+                    id = followed?.id ?: e.artistId.orEmpty(),
+                    spotifyId = (followed?.id ?: e.artistId.orEmpty()).removePrefix(SpotifyApiClient.SPOTIFY_ARTIST_PREFIX),
+                    name = primaryArtist,
+                    avatarUrl = followed?.thumbnailUrl?.ifBlank { e.thumbnailUrl } ?: e.thumbnailUrl,
+                    playCount = e.playCount,
+                    minutesSpent = addMin,
+                    source = "kacpify"
+                )
+            } else {
+                prev.copy(
+                    playCount = prev.playCount + e.playCount,
+                    minutesSpent = prev.minutesSpent + addMin
+                )
+            }
+        }
+
+        val wrapped = wrappedDef.await()
+        wrapped?.topArtists.orEmpty().forEach { spArt ->
+            val key = spArt.name.trim().lowercase()
+            val existing = artistAgg[key]
+            if (existing != null) {
+                artistAgg[key] = existing.copy(
+                    id = spArt.id.ifBlank { existing.id },
+                    spotifyId = spArt.spotifyId.ifBlank { existing.spotifyId },
+                    avatarUrl = spArt.avatarUrl.ifBlank { existing.avatarUrl },
+                    genres = spArt.genres.ifEmpty { existing.genres },
+                    source = "spotify+kacpify"
+                )
+            } else {
+                artistAgg[key] = LiveTopArtistSnapshot(
+                    id = spArt.id,
+                    spotifyId = spArt.spotifyId,
+                    name = spArt.name,
+                    avatarUrl = spArt.avatarUrl,
+                    playCount = 0,
+                    minutesSpent = 0L,
+                    genres = spArt.genres,
+                    source = "spotify"
+                )
+            }
+        }
+
+        val topArtists = artistAgg.values
+            .sortedWith(compareByDescending<LiveTopArtistSnapshot> { it.playCount }.thenByDescending { it.minutesSpent })
+            .take(20)
+
+        val likedSongs = likedEntities.map { e ->
+            LiveLikedSongSnapshot(
+                id = e.id,
+                spotifyId = e.spotifyId.orEmpty(),
+                title = e.title,
+                artist = e.artist,
+                album = e.album.orEmpty(),
+                durationMs = e.durationMs,
+                thumbnailUrl = e.thumbnailUrl,
+                likedAtMs = e.likedAt ?: 0L
+            )
+        }
+
+        val recentHistory = recentEntities.map { e ->
+            RecentPlayedSnapshot(
+                trackId = e.id,
+                spotifyId = e.spotifyId.orEmpty(),
+                title = e.title,
+                artist = e.artist,
+                album = e.album.orEmpty(),
+                thumbnailUrl = e.thumbnailUrl,
+                durationMs = e.durationMs,
+                playedAtMs = e.lastPlayedAt ?: 0L
+            )
+        }
+
+        LiveFullMusicProfileSnapshot(
+            totalListeningMs = totalListeningMs,
+            totalPlayCount = totalPlayCount,
+            uniqueTracksPlayed = uniquePlayed,
+            likedSongsCount = likedCount,
+            playlistsCount = savedPlaylists.size + localPlaylists.size,
+            followedArtistsCount = savedArtists.size,
+            savedAlbumsCount = savedAlbums.size,
+            topGenres = wrapped?.topGenres.orEmpty(),
+            mostReplayed = mostReplayed,
+            topArtists = topArtists,
+            spotifyTopTracks = wrapped?.topTracks.orEmpty().take(20),
+            playlists = allPlaylists,
+            likedSongs = likedSongs,
+            savedAlbums = savedAlbums.take(25),
+            followedArtists = savedArtists.take(30),
+            recentHistory = recentHistory
+        )
+    }
 
     private fun Track.toBrowseSongItem(): BrowseItem = BrowseItem(
         id = id,

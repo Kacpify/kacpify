@@ -1,8 +1,13 @@
 package com.kacpify.app
 
 import com.google.gson.JsonParser
-import com.kacpify.app.data.live.LiveMusicProfileSnapshot
+import com.kacpify.app.data.live.LiveFullMusicProfileSnapshot
+import com.kacpify.app.data.live.LiveLikedSongSnapshot
+import com.kacpify.app.data.live.LivePlaylistTrackSnapshot
+import com.kacpify.app.data.live.LivePlaylistWithTracksSnapshot
 import com.kacpify.app.data.live.LivePresencePayloadBuilder
+import com.kacpify.app.data.live.LiveReplayedTrackSnapshot
+import com.kacpify.app.data.live.LiveTopArtistSnapshot
 import com.kacpify.app.data.live.RecentPlayedSnapshot
 import com.kacpify.app.data.local.AppAccentColor
 import com.kacpify.app.data.local.SavedCollectionEntity
@@ -740,17 +745,84 @@ class KacpifySyncAndUpdaterTest {
         val recents2 = LivePresencePayloadBuilder.appendRecentTrack(recents1, track, nowMs = 1_700_000_010_000L)
         assertEquals(1, recents2.size)
 
-        val profile = LiveMusicProfileSnapshot(
+        val heartbeatRaw = LivePresencePayloadBuilder.buildHeartbeatPatchJson(
+            uid = cleanKey,
+            displayName = "Kacper",
+            avatarUrl = "https://i.scdn.co/image/avatar",
+            isPlaying = true,
+            track = track,
+            positionMs = 42_000L,
+            durationMs = 243_960L,
+            contextTitle = "Liked Songs",
+            recentTracks = recents2,
+            appVersion = "2.0.3",
+            deviceLabel = "Xiaomi Redmi Note 9",
+            updatedAtMs = 1_700_000_010_000L
+        )
+        val hbJson = JsonParser.parseString(heartbeatRaw).asJsonObject
+        assertEquals("Kacper", hbJson.get("displayName").asString)
+        assertTrue(hbJson.get("isPlaying").asBoolean)
+        assertEquals("playing", hbJson.get("status").asString)
+        assertFalse("Lightweight heartbeat PATCH must not overwrite profile node", hbJson.has("profile"))
+
+        val fullProfile = LiveFullMusicProfileSnapshot(
             totalListeningMs = 5_400_000L, // 90 min
             totalPlayCount = 42,
+            uniqueTracksPlayed = 18,
             likedSongsCount = 128,
+            playlistsCount = 1,
+            followedArtistsCount = 1,
+            savedAlbumsCount = 0,
+            topGenres = listOf("Synthwave", "Electronic"),
+            mostReplayed = listOf(
+                LiveReplayedTrackSnapshot(
+                    trackId = track.id,
+                    spotifyId = track.spotifyId.orEmpty(),
+                    title = track.title,
+                    artist = track.artist,
+                    playCount = 19,
+                    minutesSpent = 77L
+                )
+            ),
+            topArtists = listOf(
+                LiveTopArtistSnapshot(
+                    id = "sp_art:art99",
+                    spotifyId = "art99",
+                    name = "M83",
+                    avatarUrl = "https://i.scdn.co/image/m83art",
+                    playCount = 24,
+                    minutesSpent = 96L,
+                    genres = listOf("Synthwave"),
+                    source = "spotify+kacpify"
+                )
+            ),
+            spotifyTopTracks = listOf(track),
             playlists = listOf(
-                SavedCollectionEntity(
+                LivePlaylistWithTracksSnapshot(
                     id = "sp_pl:pl123",
+                    spotifyId = "pl123",
                     title = "Night Drive",
                     subtitle = "Playlist • Kacper",
                     thumbnailUrl = "https://i.scdn.co/image/pl123",
-                    type = "PLAYLIST"
+                    totalTrackCount = 1,
+                    tracks = listOf(
+                        LivePlaylistTrackSnapshot(
+                            id = track.id,
+                            spotifyId = track.spotifyId.orEmpty(),
+                            title = track.title,
+                            artist = track.artist,
+                            durationMs = track.durationMs
+                        )
+                    )
+                )
+            ),
+            likedSongs = listOf(
+                LiveLikedSongSnapshot(
+                    id = track.id,
+                    spotifyId = track.spotifyId.orEmpty(),
+                    title = track.title,
+                    artist = track.artist,
+                    durationMs = track.durationMs
                 )
             ),
             followedArtists = listOf(
@@ -762,36 +834,28 @@ class KacpifySyncAndUpdaterTest {
                     type = "ARTIST"
                 )
             ),
-            topTracks = listOf(track)
+            recentHistory = recents2
         )
 
-        val raw = LivePresencePayloadBuilder.buildPayloadJson(
+        val profileRaw = LivePresencePayloadBuilder.buildFullProfilePatchJson(
             uid = cleanKey,
             displayName = "Kacper",
             avatarUrl = "https://i.scdn.co/image/avatar",
-            isPlaying = true,
-            track = track,
-            positionMs = 42_000L,
-            durationMs = 243_960L,
-            contextTitle = "Liked Songs",
-            recentTracks = recents2,
-            appVersion = "2.0.2",
+            appVersion = "2.0.3",
             deviceLabel = "Xiaomi Redmi Note 9",
-            updatedAtMs = 1_700_000_010_000L,
-            musicProfile = profile
+            updatedAtMs = 1_700_000_020_000L,
+            profile = fullProfile
         )
-        val json = JsonParser.parseString(raw).asJsonObject
-        assertEquals("Kacper", json.get("displayName").asString)
-        assertTrue(json.get("isPlaying").asBoolean)
-        assertEquals("playing", json.get("status").asString)
-        assertEquals(1_700_000_010_000L, json.get("updatedAtMs").asLong)
-        assertEquals("Midnight City", json.getAsJsonObject("track").get("title").asString)
-        assertEquals(1, json.getAsJsonArray("recentTracks").size())
-        assertEquals(90L, json.getAsJsonObject("stats").get("totalListeningMinutes").asLong)
-        assertEquals(128, json.getAsJsonObject("stats").get("likedSongsCount").asInt)
-        assertEquals("Night Drive", json.getAsJsonArray("playlists").first().asJsonObject.get("title").asString)
-        assertEquals("pl123", json.getAsJsonArray("playlists").first().asJsonObject.get("spotifyId").asString)
-        assertEquals("M83", json.getAsJsonArray("followedArtists").first().asJsonObject.get("name").asString)
-        assertEquals(1, json.getAsJsonArray("topTracks").size())
+        val pJson = JsonParser.parseString(profileRaw).asJsonObject
+        val profileNode = pJson.getAsJsonObject("profile")
+        assertEquals(90L, profileNode.getAsJsonObject("stats").get("totalListeningMinutes").asLong)
+        assertEquals("Midnight City", profileNode.getAsJsonObject("stats").get("mostReplayedTitle").asString)
+        assertEquals(19, profileNode.getAsJsonArray("mostReplayed").first().asJsonObject.get("playCount").asInt)
+        assertEquals("M83", profileNode.getAsJsonArray("topArtists").first().asJsonObject.get("name").asString)
+        val plObj = profileNode.getAsJsonArray("playlists").first().asJsonObject
+        assertEquals("Night Drive", plObj.get("title").asString)
+        assertEquals(1, plObj.getAsJsonArray("tracks").size())
+        assertEquals("Midnight City", plObj.getAsJsonArray("tracks").first().asJsonObject.get("title").asString)
+        assertEquals(1, profileNode.getAsJsonArray("likedSongs").size())
     }
 }

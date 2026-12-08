@@ -137,6 +137,21 @@ interface KacpifyDao {
     @Query("SELECT COALESCE(SUM(playCount * CASE WHEN durationMs > 0 THEN durationMs ELSE 195000 END), 0) FROM tracks WHERE playCount > 0")
     fun observeTotalListeningMs(): Flow<Long>
 
+    @Query("SELECT * FROM tracks WHERE playCount > 0 ORDER BY playCount DESC, lastPlayedAt DESC LIMIT :limit")
+    suspend fun getMostPlayedTrackEntitiesOnce(limit: Int = 40): List<TrackEntity>
+
+    @Query("SELECT * FROM tracks WHERE lastPlayedAt IS NOT NULL ORDER BY lastPlayedAt DESC LIMIT :limit")
+    suspend fun getRecentlyPlayedTrackEntitiesOnce(limit: Int = 50): List<TrackEntity>
+
+    @Query("SELECT COALESCE(SUM(playCount), 0) FROM tracks")
+    suspend fun getTotalPlayCountOnce(): Int
+
+    @Query("SELECT COALESCE(SUM(playCount * CASE WHEN durationMs > 0 THEN durationMs ELSE 195000 END), 0) FROM tracks WHERE playCount > 0")
+    suspend fun getTotalListeningMsOnce(): Long
+
+    @Query("SELECT COUNT(*) FROM tracks WHERE playCount > 0")
+    suspend fun getUniquePlayedTrackCountOnce(): Int
+
     @Query("SELECT * FROM tracks WHERE localFilePath IS NOT NULL ORDER BY downloadedAt DESC")
     fun observeDownloadedTracks(): Flow<List<TrackEntity>>
 
