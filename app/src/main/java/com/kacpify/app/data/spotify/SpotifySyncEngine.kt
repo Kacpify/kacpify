@@ -1,7 +1,11 @@
 package com.kacpify.app.data.spotify
 
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import com.kacpify.app.data.local.KacpifyDao
 import com.kacpify.app.data.local.PendingSpotifyLikeEntity
+import com.kacpify.app.data.local.PendingSpotifyMutationEntity
 import com.kacpify.app.data.local.SavedCollectionEntity
 import com.kacpify.app.data.local.TrackMatchEntity
 import com.kacpify.app.data.local.toEntity
@@ -346,6 +350,7 @@ class SpotifySyncEngine(
                 try {
                     // Step 1: ALWAYS push local pending mutations BEFORE pulling from Spotify!
                     flushPendingLikes()
+                    flushPendingMutations()
 
                     // Step 2: Check first page (50 tracks)
                     var authExpired = false
@@ -471,6 +476,7 @@ class SpotifySyncEngine(
             try {
                 // Step 1: Flush local outbox first so local likes/unlikes win over stale remote data
                 flushPendingLikes()
+                flushPendingMutations()
 
                 val (library, remoteLiked, remoteRecents) = coroutineScope {
                     val libDef = async { runCatching { pathfinder.fetchLibraryV3() }.getOrNull() }
@@ -749,7 +755,8 @@ class SpotifySyncEngine(
             val result = if (type == "PLAYLIST") {
                 val rootRes = pathfinder.setPlaylistInRootlist(resolvedSpotifyId, add = newSaved)
                 if (rootRes == SpotifyWriteResult.SUCCESS) rootRes
-                else spotifyApi.setUriInLibraryResult(uri, newSaved)
+                else if (!newSaved) spotifyApi.unfollowPlaylistFallback(resolvedSpotifyId)
+                else spotifyApi.setUriInLibraryResult(uri, true)
             } else {
                 val pfRes = pathfinder.setEntityInLibrary(uri, newSaved)
                 if (pfRes == SpotifyWriteResult.SUCCESS) pfRes
@@ -761,7 +768,22 @@ class SpotifySyncEngine(
                     lastDiagnostic = if (newSaved) "Synced $title to Spotify library" else "Removed $title from Spotify library"
                 )
                 true
-            } else false
+            } else {
+                // Queue into durable outbox so temporary offline/401 STILL syncs to Spotify automatically!
+                val payload = JsonObject().apply {
+                    addProperty("uri", uri)
+                    addProperty("type", type)
+                    addProperty("title", title)
+                }.toString()
+                dao.insertPendingMutation(
+                    PendingSpotifyMutationEntity(
+                        actionType = if (newSaved) "FOLLOW_ENTITY" else "UNFOLLOW_ENTITY",
+                        targetId = resolvedSpotifyId,
+                        payloadJson = payload
+                    )
+                )
+                false
+            }
         }
 
         CollectionSyncOutcome(isSaved = newSaved, syncedWithSpotify = synced)
@@ -770,33 +792,149 @@ class SpotifySyncEngine(
     // ======================== REAL SPOTIFY PLAYLIST CREATION / EDITING / TRACKS ========================
 
     /**
+     * Flushes every queued playlist/follow/album mutation from `pending_spotify_mutations` to Spotify.
+     */
+    suspend fun flushPendingMutations(): Int = withContext(Dispatchers.IO) {
+        val session = sessionStore.getCurrent()
+        if (!session.isLoggedIn) return@withContext 0
+        val pending = dao.getAllPendingMutations()
+        if (pending.isEmpty()) return@withContext 0
+
+        var flushed = 0
+        for (item in pending) {
+            val payload = runCatching { JsonParser.parseString(item.payloadJson).asJsonObject }.getOrNull()
+            val ok = when (item.actionType) {
+                "CREATE_PLAYLIST" -> {
+                    val name = payload?.get("name")?.asString.orEmpty()
+                    val desc = payload?.get("description")?.asString.orEmpty()
+                    val uris = payload?.getAsJsonArray("trackUris")?.mapNotNull { it.asString }.orEmpty()
+                    val created = pathfinder.createPlaylist(name, desc) ?: spotifyApi.createPlaylistFallback(name, desc)
+                    if (!created.isNullOrBlank()) {
+                        if (uris.isNotEmpty()) {
+                            val r = pathfinder.addTracksToPlaylist(created, uris)
+                            if (r != SpotifyWriteResult.SUCCESS) spotifyApi.addTracksToPlaylistFallback(created, uris)
+                        }
+                        dao.saveCollection(
+                            SavedCollectionEntity(
+                                id = "${SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX}$created",
+                                title = name,
+                                subtitle = "Playlist • ${session.displayName.ifBlank { "You" }}",
+                                thumbnailUrl = "",
+                                type = "PLAYLIST",
+                                savedAt = System.currentTimeMillis()
+                            )
+                        )
+                        true
+                    } else false
+                }
+                "RENAME_PLAYLIST" -> {
+                    val name = payload?.get("name")?.asString.orEmpty()
+                    val desc = payload?.get("description")?.takeIf { !it.isJsonNull }?.asString
+                    pathfinder.updatePlaylistDetails(item.targetId, name, desc) == SpotifyWriteResult.SUCCESS ||
+                        spotifyApi.updatePlaylistDetailsFallback(item.targetId, name, desc) == SpotifyWriteResult.SUCCESS
+                }
+                "ADD_TRACK" -> {
+                    val uri = payload?.get("trackUri")?.asString.orEmpty()
+                    uri.isNotBlank() && (
+                        pathfinder.addTracksToPlaylist(item.targetId, listOf(uri)) == SpotifyWriteResult.SUCCESS ||
+                            spotifyApi.addTracksToPlaylistFallback(item.targetId, listOf(uri)) == SpotifyWriteResult.SUCCESS
+                        )
+                }
+                "REMOVE_TRACK" -> {
+                    val uri = payload?.get("trackUri")?.asString.orEmpty()
+                    val uid = payload?.get("itemUid")?.takeIf { !it.isJsonNull }?.asString
+                    uri.isNotBlank() && (
+                        pathfinder.removeTrackFromPlaylist(item.targetId, uri, uid) == SpotifyWriteResult.SUCCESS ||
+                            spotifyApi.removeTrackFromPlaylistFallback(item.targetId, uri) == SpotifyWriteResult.SUCCESS
+                        )
+                }
+                "FOLLOW_ENTITY", "UNFOLLOW_ENTITY" -> {
+                    val saved = item.actionType == "FOLLOW_ENTITY"
+                    val uri = payload?.get("uri")?.asString.orEmpty()
+                    val type = payload?.get("type")?.asString.orEmpty()
+                    if (type == "PLAYLIST") {
+                        pathfinder.setPlaylistInRootlist(item.targetId, add = saved) == SpotifyWriteResult.SUCCESS ||
+                            (if (!saved) spotifyApi.unfollowPlaylistFallback(item.targetId) else spotifyApi.setUriInLibraryResult(uri, true)) == SpotifyWriteResult.SUCCESS
+                    } else {
+                        pathfinder.setEntityInLibrary(uri, saved) == SpotifyWriteResult.SUCCESS ||
+                            spotifyApi.setUriInLibraryResult(uri, saved) == SpotifyWriteResult.SUCCESS
+                    }
+                }
+                "DELETE_PLAYLIST" -> {
+                    pathfinder.setPlaylistInRootlist(item.targetId, add = false) == SpotifyWriteResult.SUCCESS ||
+                        spotifyApi.unfollowPlaylistFallback(item.targetId) == SpotifyWriteResult.SUCCESS
+                }
+                else -> true
+            }
+            if (ok) {
+                dao.deletePendingMutation(item.id)
+                lastLibraryV3SyncMs = 0L
+                flushed++
+            } else if (item.retryCount >= 6) {
+                dao.deletePendingMutation(item.id)
+            } else {
+                dao.markPendingMutationRetried(item.id)
+                if (sessionStore.getCurrent().isTokenExpiredOrNearExpiry) break
+            }
+        }
+        flushed
+    }
+
+    /**
      * Creates a real playlist on Spotify (with initial tracks if provided) and saves it to Kacpify Library.
-     * Returns canonical `sp_pl:<id>` if created on Spotify, or null if offline/failed.
+     * If temporarily offline / token refreshing, queues into `pending_spotify_mutations` instead of
+     * creating a disconnected local-only playlist!
+     * Returns canonical `sp_pl:<id>` if created immediately on Spotify, or null if queued offline.
      */
     suspend fun createSpotifyPlaylist(
         name: String,
         description: String = "",
-        initialTracks: List<Track> = emptyList()
+        initialTracks: List<Track> = emptyList(),
+        queueIfOffline: Boolean = true
     ): String? = withContext(Dispatchers.IO) {
         val session = sessionStore.getCurrent()
         if (!session.isLoggedIn) return@withContext null
 
-        val spPlaylistId = syncMutex.withLock {
-            pathfinder.createPlaylist(name, description)
-                ?: spotifyApi.createPlaylistFallback(name, description)
-        } ?: return@withContext null
-
-        val canonicalId = "${SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX}$spPlaylistId"
         val uris = mutableListOf<String>()
         for (t in initialTracks) {
             val spId = extractSpotifyId(t)
                 ?: runCatching { reverseMatcher.resolveSpotifyTrack(t)?.spotifyId }.getOrNull()
             if (!spId.isNullOrBlank()) uris.add("spotify:track:$spId")
         }
+
+        val spPlaylistId = syncMutex.withLock {
+            pathfinder.createPlaylist(name, description)
+                ?: spotifyApi.createPlaylistFallback(name, description)
+        }
+
+        if (spPlaylistId.isNullOrBlank()) {
+            if (queueIfOffline) {
+                val payload = JsonObject().apply {
+                    addProperty("name", name.trim())
+                    addProperty("description", description.trim())
+                    add("trackUris", JsonArray().apply { uris.forEach { add(it) } })
+                }.toString()
+                dao.insertPendingMutation(
+                    PendingSpotifyMutationEntity(
+                        actionType = "CREATE_PLAYLIST",
+                        targetId = name.trim(),
+                        payloadJson = payload
+                    )
+                )
+            }
+            _state.value = _state.value.copy(
+                lastDiagnostic = pathfinder.lastHttpDiagnostic.ifBlank { "Queued playlist \"$name\" for Spotify sync" }
+            )
+            return@withContext null
+        }
+
+        val canonicalId = "${SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX}$spPlaylistId"
         if (uris.isNotEmpty()) {
-            val res = pathfinder.addTracksToPlaylist(spPlaylistId, uris)
-            if (res != SpotifyWriteResult.SUCCESS) {
-                spotifyApi.addTracksToPlaylistFallback(spPlaylistId, uris)
+            uris.chunked(50).forEach { batch ->
+                val res = pathfinder.addTracksToPlaylist(spPlaylistId, batch)
+                if (res != SpotifyWriteResult.SUCCESS) {
+                    spotifyApi.addTracksToPlaylistFallback(spPlaylistId, batch)
+                }
             }
         }
 
@@ -811,6 +949,7 @@ class SpotifySyncEngine(
             )
         )
         lastLibraryV3SyncMs = 0L
+        _state.value = _state.value.copy(lastDiagnostic = "Created \"$name\" on Spotify")
         canonicalId
     }
 
@@ -828,12 +967,24 @@ class SpotifySyncEngine(
                     spotifyApi.addTracksToPlaylistFallback(cleanPlId, listOf(uri)) == SpotifyWriteResult.SUCCESS
                 if (ok) {
                     _state.value = _state.value.copy(lastDiagnostic = "Added \"${track.title}\" to Spotify playlist")
+                } else {
+                    dao.insertPendingMutation(
+                        PendingSpotifyMutationEntity(
+                            actionType = "ADD_TRACK",
+                            targetId = cleanPlId,
+                            payloadJson = JsonObject().apply { addProperty("trackUri", uri) }.toString()
+                        )
+                    )
                 }
                 ok
             }
         }
 
-    suspend fun removeTrackFromSpotifyPlaylist(spotifyPlaylistId: String, track: Track): Boolean =
+    suspend fun removeTrackFromSpotifyPlaylist(
+        spotifyPlaylistId: String,
+        track: Track,
+        itemUid: String? = null
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val cleanPlId = spotifyPlaylistId.removePrefix(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX)
             val spId = extractSpotifyId(track)
@@ -842,7 +993,7 @@ class SpotifySyncEngine(
 
             val uri = "spotify:track:$spId"
             syncMutex.withLock {
-                val res = pathfinder.removeTrackFromPlaylist(cleanPlId, uri)
+                val res = pathfinder.removeTrackFromPlaylist(cleanPlId, uri, itemUid)
                 val ok = res == SpotifyWriteResult.SUCCESS ||
                     spotifyApi.removeTrackFromPlaylistFallback(cleanPlId, uri) == SpotifyWriteResult.SUCCESS
                 if (ok) {
@@ -867,9 +1018,106 @@ class SpotifySyncEngine(
                     dao.saveCollection(existing.copy(title = newName.trim()))
                 }
                 lastLibraryV3SyncMs = 0L
+                _state.value = _state.value.copy(lastDiagnostic = "Updated \"$newName\" on Spotify")
             }
             ok
         }
+
+    suspend fun reorderSpotifyPlaylistTrack(
+        spotifyPlaylistId: String,
+        itemUid: String,
+        beforeUid: String? = null,
+        afterUid: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanPlId = spotifyPlaylistId.removePrefix(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX)
+        syncMutex.withLock {
+            pathfinder.moveTrackInPlaylist(cleanPlId, itemUid, beforeUid, afterUid) == SpotifyWriteResult.SUCCESS
+        }
+    }
+
+    suspend fun deleteOrUnfollowSpotifyPlaylist(spotifyPlaylistId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val cleanPlId = spotifyPlaylistId.removePrefix(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX)
+            val canonicalId = "${SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX}$cleanPlId"
+            dao.removeSavedCollection(canonicalId)
+            val ok = syncMutex.withLock {
+                pathfinder.setPlaylistInRootlist(cleanPlId, add = false) == SpotifyWriteResult.SUCCESS ||
+                    spotifyApi.unfollowPlaylistFallback(cleanPlId) == SpotifyWriteResult.SUCCESS
+            }
+            if (!ok) {
+                dao.insertPendingMutation(
+                    PendingSpotifyMutationEntity(
+                        actionType = "DELETE_PLAYLIST",
+                        targetId = cleanPlId,
+                        payloadJson = "{}"
+                    )
+                )
+            } else {
+                lastLibraryV3SyncMs = 0L
+                _state.value = _state.value.copy(lastDiagnostic = "Removed playlist from Spotify")
+            }
+            ok
+        }
+
+    /**
+     * Scans a real Spotify playlist and deletes duplicate track entries by exact UID directly on Spotify.
+     * Returns number of duplicates removed (0 if none or failed).
+     */
+    suspend fun removeDuplicateTracksFromSpotifyPlaylist(spotifyPlaylistId: String): Int =
+        withContext(Dispatchers.IO) {
+            val cleanPlId = spotifyPlaylistId.removePrefix(SpotifyApiClient.SPOTIFY_PLAYLIST_PREFIX)
+            val entries = pathfinder.fetchAllPlaylistItemEntries(cleanPlId)
+            val seenUris = HashSet<String>()
+            val dupUids = ArrayList<String>()
+            for ((uri, uid) in entries) {
+                if (!seenUris.add(uri) && uid.isNotBlank()) {
+                    dupUids.add(uid)
+                }
+            }
+            if (dupUids.isEmpty()) return@withContext 0
+            var removed = 0
+            syncMutex.withLock {
+                dupUids.chunked(50).forEach { batch ->
+                    if (pathfinder.removeUidsFromPlaylist(cleanPlId, batch) == SpotifyWriteResult.SUCCESS) {
+                        removed += batch.size
+                    }
+                }
+            }
+            if (removed > 0) {
+                _state.value = _state.value.copy(lastDiagnostic = "Removed $removed duplicate track(s) on Spotify")
+            }
+            removed
+        }
+
+    /**
+     * Migrates a legacy v1.x local Room playlist straight to the user's real Spotify account
+     * and deletes the old local copy once Spotify confirms creation!
+     */
+    suspend fun migrateLegacyLocalPlaylistToSpotify(localPlaylistId: Long): String? =
+        withContext(Dispatchers.IO) {
+            val playlists = dao.getPlaylistsOnce()
+            val pl = playlists.firstOrNull { it.id == localPlaylistId } ?: return@withContext null
+            val tracks = dao.getLocalPlaylistTracksOnce(localPlaylistId).map { it.toTrack() }
+            val spPlId = createSpotifyPlaylist(
+                name = pl.name,
+                description = pl.description,
+                initialTracks = tracks,
+                queueIfOffline = false
+            ) ?: return@withContext null
+            dao.deletePlaylist(localPlaylistId)
+            spPlId
+        }
+
+    suspend fun migrateAllLegacyLocalPlaylistsToSpotify(): Int = withContext(Dispatchers.IO) {
+        var migrated = 0
+        for (pl in dao.getPlaylistsOnce()) {
+            if (migrateLegacyLocalPlaylistToSpotify(pl.id) != null) migrated++
+        }
+        migrated
+    }
+
+    val activeSpclientHost: String
+        get() = pathfinder.activeSpclientBaseUrl
 
     // ======================== REAL SPOTIFY WRAPPED DATA ========================
 

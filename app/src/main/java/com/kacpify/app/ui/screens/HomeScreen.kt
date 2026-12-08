@@ -67,9 +67,11 @@ import com.kacpify.app.ui.theme.LikedGradientStart
 import com.kacpify.app.ui.theme.LocalGlassEnabled
 import com.kacpify.app.ui.theme.LocalKacpifyAccent
 import com.kacpify.app.ui.theme.LocalKacpifyBackground
+import com.kacpify.app.ui.theme.LocalKacpifySettings
 import com.kacpify.app.ui.theme.SpotifyPillUnselected
 import com.kacpify.app.ui.theme.SpotifyPureBlack
 import com.kacpify.app.ui.theme.SpotifyTextPrimary
+import com.kacpify.app.ui.theme.SpotifyTextSecondary
 import com.kacpify.app.ui.theme.rememberKacpifyGlassStyle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -116,6 +118,7 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     val accent = LocalKacpifyAccent.current
     val bgColor = LocalKacpifyBackground.current
+    val settings = LocalKacpifySettings.current
     val glassOn = LocalGlassEnabled.current
 
     var sections by remember { mutableStateOf<List<HomeSection>>(emptyList()) }
@@ -277,76 +280,100 @@ fun HomeScreen(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = bottomContentPadding + 22.dp)
         ) {
+            if (settings.offlineMode) {
+                item(key = "offline_banner") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(accent.copy(alpha = 0.16f))
+                            .spotifyBounceClick(scaleDown = 0.97f, onClick = onOpenDownloads)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Offline Mode Active", fontSize = 13.5.sp, fontWeight = FontWeight.ExtraBold, color = accent)
+                            Text("Tap to play your ${downloadedTrackIds.size} downloaded songs", fontSize = 11.5.sp, color = SpotifyTextSecondary)
+                        }
+                    }
+                }
+            }
+
             // 8-Tile (4x2) Liquid Glass Quick Access Grid
-            item(key = "quick_access") {
-                Spacer(Modifier.height(4.dp))
-                SpotifyQuickAccessGrid(
-                    quickSpotifyPlaylists = quickPlaylists,
-                    savedCollections = savedCollections,
-                    localPlaylists = playlists,
-                    recentlyPlayed = recentlyPlayed,
-                    downloadsCount = downloadedTrackIds.size,
-                    onOpenLikedSongs = onOpenLikedSongs,
-                    onOpenDownloads = onOpenDownloads,
-                    onOpenLocalPlaylist = onOpenLocalPlaylist,
-                    onOpenRemoteCollection = onOpenRemoteCollection,
-                    onPlayRecentTrack = { track -> onPlayTrack(track, recentlyPlayed, "Recently Played") }
-                )
-                Spacer(Modifier.height(16.dp))
+            if (settings.homeShowQuickAccess) {
+                item(key = "quick_access") {
+                    Spacer(Modifier.height(4.dp))
+                    SpotifyQuickAccessGrid(
+                        quickSpotifyPlaylists = quickPlaylists,
+                        savedCollections = savedCollections,
+                        localPlaylists = playlists,
+                        recentlyPlayed = recentlyPlayed,
+                        downloadsCount = downloadedTrackIds.size,
+                        onOpenLikedSongs = onOpenLikedSongs,
+                        onOpenDownloads = onOpenDownloads,
+                        onOpenLocalPlaylist = onOpenLocalPlaylist,
+                        onOpenRemoteCollection = onOpenRemoteCollection,
+                        onPlayRecentTrack = { track -> onPlayTrack(track, recentlyPlayed, "Recently Played") }
+                    )
+                    Spacer(Modifier.height(16.dp))
+                }
             }
 
             // 2026 Wrapped Banner
-            item(key = "wrapped_banner") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(Color(0xFF3B1A78), Color(0xFF9D174D), Color(0xFF065F46))
-                            )
-                        )
-                        .appleGlassSurface(cornerRadius = 16.dp, fillAlpha = 0.04f, borderAlpha = 0.24f, enabled = glassOn)
-                        .spotifyBounceClick(scaleDown = 0.965f, onClick = onOpenWrapped)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
+            if (settings.homeShowWrappedBanner) {
+                item(key = "wrapped_banner") {
+                    Row(
                         modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(11.dp))
-                            .background(Color.Black.copy(alpha = 0.30f)),
-                        contentAlignment = Alignment.Center
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(Color(0xFF3B1A78), Color(0xFF9D174D), Color(0xFF065F46))
+                                )
+                            )
+                            .appleGlassSurface(cornerRadius = 16.dp, fillAlpha = 0.04f, borderAlpha = 0.24f, enabled = glassOn)
+                            .spotifyBounceClick(scaleDown = 0.965f, onClick = onOpenWrapped)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "26",
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Black,
-                            color = Color.White
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(Color.Black.copy(alpha = 0.30f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "26",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Black,
+                                color = Color.White
+                            )
+                        }
+                        Spacer(Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Your 2026 Wrapped",
+                                fontSize = 16.5.sp,
+                                fontWeight = FontWeight.Black,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "Live top songs, artists & genres from your Spotify account",
+                                fontSize = 12.sp,
+                                color = Color.White.copy(alpha = 0.86f)
+                            )
+                        }
                     }
-                    Spacer(Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Your 2026 Wrapped",
-                            fontSize = 16.5.sp,
-                            fontWeight = FontWeight.Black,
-                            color = Color.White
-                        )
-                        Text(
-                            text = "Live top songs, artists & genres from your Spotify account",
-                            fontSize = 12.sp,
-                            color = Color.White.copy(alpha = 0.86f)
-                        )
-                    }
+                    Spacer(Modifier.height(20.dp))
                 }
-                Spacer(Modifier.height(20.dp))
             }
 
             // Local Jump Back In carousel
             val hasSpotifyJumpBack = sections.any { it.title.equals("Jump back in", ignoreCase = true) }
-            if (!hasSpotifyJumpBack && recentlyPlayed.isNotEmpty() && selectedChip != HomeChip.PLAYLISTS) {
+            if (settings.homeShowRecentlyPlayed && !hasSpotifyJumpBack && recentlyPlayed.isNotEmpty() && selectedChip != HomeChip.PLAYLISTS) {
                 item(key = "local_jump_back") {
                     val jumpRowState = rememberLazyListState()
                     Text(
@@ -384,79 +411,81 @@ fun HomeScreen(
                 }
             }
 
-            when {
-                isLoading && sections.isEmpty() -> {
-                    item { HomeShimmerLoading() }
-                }
-                errorMessage != null && sections.isEmpty() -> {
-                    item {
-                        EmptyOrErrorState(
-                            title = "Couldn't load your feed",
-                            subtitle = errorMessage ?: "Check your connection or play offline downloads in Your Library.",
-                            icon = Icons.Rounded.WifiOff,
-                            actionLabel = "Retry",
-                            onAction = { loadHome() }
-                        )
+            if (settings.homeShowRecommendations) {
+                when {
+                    isLoading && sections.isEmpty() -> {
+                        item { HomeShimmerLoading() }
                     }
-                }
-                else -> {
-                    itemsIndexed(filteredSections, key = { _, s -> s.title }) { secIdx, section ->
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .staggeredSpringEntrance(secIdx.coerceAtMost(5))
-                                .padding(bottom = 24.dp)
-                        ) {
-                            Text(
-                                text = section.title,
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.Black,
-                                color = SpotifyTextPrimary,
-                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp)
+                    errorMessage != null && sections.isEmpty() -> {
+                        item {
+                            EmptyOrErrorState(
+                                title = "Couldn't load your feed",
+                                subtitle = errorMessage ?: "Check your connection or play offline downloads in Your Library.",
+                                icon = Icons.Rounded.WifiOff,
+                                actionLabel = "Retry",
+                                onAction = { loadHome() }
                             )
+                        }
+                    }
+                    else -> {
+                        itemsIndexed(filteredSections, key = { _, s -> s.title }) { secIdx, section ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .staggeredSpringEntrance(secIdx.coerceAtMost(5))
+                                    .padding(bottom = 24.dp)
+                            ) {
+                                Text(
+                                    text = section.title,
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.Black,
+                                    color = SpotifyTextPrimary,
+                                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp)
+                                )
 
-                            if (section.isTrackList) {
-                                val tracks = remember(section.items) {
-                                    section.items.mapNotNull { it.toTrackOrNull() }
-                                }
-                                tracks.take(5).forEach { track ->
-                                    TrackRow(
-                                        track = track,
-                                        isPlaying = track.id == currentPlayingTrackId,
-                                        isLiked = track.id in likedTrackIds,
-                                        isDownloaded = track.id in downloadedTrackIds,
-                                        downloadProgress = activeDownloads[track.id],
-                                        onClick = { onPlayTrack(track, tracks, section.title) },
-                                        onMoreClick = { onTrackMoreClick(track) }
-                                    )
-                                }
-                            } else {
-                                val rowState = rememberLazyListState()
-                                val sectionTracks = remember(section.items) {
-                                    section.items.mapNotNull { it.toTrackOrNull() }
-                                }
-                                LazyRow(
-                                    state = rowState,
-                                    contentPadding = PaddingValues(horizontal = 16.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    items(section.items, key = { "${section.title}_${it.id}_${it.title}" }) { item ->
-                                        val key = "${section.title}_${item.id}_${item.title}"
-                                        SquareMediaCard(
-                                            item = item,
-                                            cardSize = 148.dp,
-                                            onClick = {
-                                                val asTrack = if (item.type == BrowseItemType.SONG) {
-                                                    item.toTrackOrNull()
-                                                } else null
-                                                if (asTrack != null) {
-                                                    onPlayTrack(asTrack, sectionTracks, section.title)
-                                                } else {
-                                                    onOpenBrowseItem(item)
-                                                }
-                                            },
-                                            modifier = Modifier.carouselCardMotion(rowState, key)
+                                if (section.isTrackList) {
+                                    val tracks = remember(section.items) {
+                                        section.items.mapNotNull { it.toTrackOrNull() }
+                                    }
+                                    tracks.take(5).forEach { track ->
+                                        TrackRow(
+                                            track = track,
+                                            isPlaying = track.id == currentPlayingTrackId,
+                                            isLiked = track.id in likedTrackIds,
+                                            isDownloaded = track.id in downloadedTrackIds,
+                                            downloadProgress = activeDownloads[track.id],
+                                            onClick = { onPlayTrack(track, tracks, section.title) },
+                                            onMoreClick = { onTrackMoreClick(track) }
                                         )
+                                    }
+                                } else {
+                                    val rowState = rememberLazyListState()
+                                    val sectionTracks = remember(section.items) {
+                                        section.items.mapNotNull { it.toTrackOrNull() }
+                                    }
+                                    LazyRow(
+                                        state = rowState,
+                                        contentPadding = PaddingValues(horizontal = 16.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        items(section.items, key = { "${section.title}_${it.id}_${it.title}" }) { item ->
+                                            val key = "${section.title}_${item.id}_${item.title}"
+                                            SquareMediaCard(
+                                                item = item,
+                                                cardSize = 148.dp,
+                                                onClick = {
+                                                    val asTrack = if (item.type == BrowseItemType.SONG) {
+                                                        item.toTrackOrNull()
+                                                    } else null
+                                                    if (asTrack != null) {
+                                                        onPlayTrack(asTrack, sectionTracks, section.title)
+                                                    } else {
+                                                        onOpenBrowseItem(item)
+                                                    }
+                                                },
+                                                modifier = Modifier.carouselCardMotion(rowState, key)
+                                            )
+                                        }
                                     }
                                 }
                             }

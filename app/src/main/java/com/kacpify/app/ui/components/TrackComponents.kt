@@ -80,9 +80,11 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.kacpify.app.data.local.PlaylistSummary
 import com.kacpify.app.data.local.SavedCollectionEntity
+import com.kacpify.app.data.local.TrackSwipeAction
 import com.kacpify.app.data.model.BrowseItem
 import com.kacpify.app.data.model.BrowseItemType
 import com.kacpify.app.data.model.Track
+import com.kacpify.app.data.model.formatDurationMs
 import com.kacpify.app.data.model.upgradeThumbnailUrl
 import com.kacpify.app.data.spotify.SpotifySession
 import com.kacpify.app.player.PlaybackProgress
@@ -92,6 +94,7 @@ import com.kacpify.app.ui.glass.appleGlassSurface
 import com.kacpify.app.ui.theme.LocalArtworkCornerStyle
 import com.kacpify.app.ui.theme.LocalGlassEnabled
 import com.kacpify.app.ui.theme.LocalKacpifyAccent
+import com.kacpify.app.ui.theme.LocalKacpifySettings
 import com.kacpify.app.ui.theme.LocalPerformanceTier
 import com.kacpify.app.ui.theme.PerformanceTier
 import com.kacpify.app.ui.theme.SpotifyDivider
@@ -107,7 +110,10 @@ import kotlinx.coroutines.flow.StateFlow
 @Immutable
 data class TrackQuickActions(
     val onPlayNext: (Track) -> Unit,
-    val onToggleLike: (Track) -> Unit
+    val onToggleLike: (Track) -> Unit,
+    val onAddToQueue: (Track) -> Unit = {},
+    val onAddToPlaylist: (Track) -> Unit = {},
+    val onDownload: (Track) -> Unit = {}
 )
 
 val LocalTrackArtResolver = staticCompositionLocalOf<(suspend (Track) -> String)?> { null }
@@ -296,12 +302,26 @@ fun TrackRow(
     modifier: Modifier = Modifier
 ) {
     val accent = LocalKacpifyAccent.current
+    val settings = LocalKacpifySettings.current
     val glassOn = LocalGlassEnabled.current
     val perfTier = LocalPerformanceTier.current
     val artCorner = LocalArtworkCornerStyle.current.cardDp
+    val density = settings.listDensity
     val artResolver = LocalTrackArtResolver.current
     val quickActions = LocalTrackQuickActions.current
     val haptics = rememberKacpifyHaptics()
+
+    fun resolveSwipeCallback(action: TrackSwipeAction): (() -> Unit)? {
+        val qa = quickActions ?: return null
+        return when (action) {
+            TrackSwipeAction.PLAY_NEXT -> { { qa.onPlayNext(track) } }
+            TrackSwipeAction.LIKE -> { { qa.onToggleLike(track) } }
+            TrackSwipeAction.ADD_TO_QUEUE -> { { qa.onAddToQueue(track) } }
+            TrackSwipeAction.ADD_TO_PLAYLIST -> { { qa.onAddToPlaylist(track) } }
+            TrackSwipeAction.DOWNLOAD -> { { qa.onDownload(track) } }
+            TrackSwipeAction.OFF -> null
+        }
+    }
 
     var resolvedThumb by remember(track.id, track.thumbnailUrl) {
         mutableStateOf(track.thumbnailUrl)
@@ -331,8 +351,8 @@ fun TrackRow(
 
     SwipeableTrackActionRow(
         isLiked = isLiked,
-        onSwipePlayNext = quickActions?.let { actions -> { actions.onPlayNext(track) } },
-        onSwipeToggleLike = quickActions?.let { actions -> { actions.onToggleLike(track) } },
+        onSwipePlayNext = resolveSwipeCallback(settings.swipeRightAction),
+        onSwipeToggleLike = resolveSwipeCallback(settings.swipeLeftAction),
         modifier = modifier
     ) {
         Row(
@@ -360,8 +380,8 @@ fun TrackRow(
                 .padding(
                     start = if (isPlaying) 10.dp else 16.dp,
                     end = if (isPlaying) 4.dp else 6.dp,
-                    top = 7.dp,
-                    bottom = 7.dp
+                    top = density.rowVerticalPadDp.dp,
+                    bottom = density.rowVerticalPadDp.dp
                 ),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -377,14 +397,15 @@ fun TrackRow(
                         color = if (isPlaying) accent else SpotifyTextSecondary
                     )
                 }
-            } else {
+            } else if (settings.showTrackRowArt) {
                 val displayUrl = remember(resolvedThumb) { upgradeThumbnailUrl(resolvedThumb, size = 180) }
+                val rowArtShape = if (artCorner >= 500) CircleShape else RoundedCornerShape(artCorner.coerceAtMost(12).dp)
                 KacpifyArtwork(
                     url = displayUrl,
                     fallbackUrl = resolvedThumb,
                     contentDescription = track.title,
-                    modifier = Modifier.size(48.dp),
-                    shape = RoundedCornerShape(artCorner.coerceAtMost(10).dp),
+                    modifier = Modifier.size(density.rowArtSizeDp.dp),
+                    shape = rowArtShape,
                     decodeSizePx = 144
                 )
                 Spacer(Modifier.width(12.dp))
@@ -420,7 +441,7 @@ fun TrackRow(
                                 .padding(end = 4.dp)
                         )
                     }
-                    if (track.isExplicit) {
+                    if (track.isExplicit && settings.showExplicitBadges) {
                         Box(
                             modifier = Modifier
                                 .padding(end = 5.dp)
@@ -441,8 +462,17 @@ fun TrackRow(
                         style = MaterialTheme.typography.bodySmall,
                         color = SpotifyTextSecondary,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (settings.showTrackDurations && track.durationMs > 0L) {
+                        Text(
+                            text = " • ${formatDurationMs(track.durationMs)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SpotifyTextMuted,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
 
@@ -862,20 +892,26 @@ private fun SheetActionItem(
 
 @Composable
 fun AddToPlaylistBottomSheet(
-    playlists: List<PlaylistSummary>,
+    playlists: List<PlaylistSummary> = emptyList(),
     spotifyPlaylists: List<SavedCollectionEntity> = emptyList(),
     onDismiss: () -> Unit,
-    onSelectPlaylist: (Long) -> Unit,
+    onSelectPlaylist: (Long) -> Unit = {},
     onSelectSpotifyPlaylist: (SavedCollectionEntity) -> Unit = {},
     onCreatePlaylist: (String) -> Unit
 ) {
     val accent = LocalKacpifyAccent.current
     var showCreateDialog by remember { mutableStateOf(false) }
+    var filterQuery by remember { mutableStateOf("") }
+
+    val filteredSpotify = remember(spotifyPlaylists, filterQuery) {
+        if (filterQuery.isBlank()) spotifyPlaylists
+        else spotifyPlaylists.filter { it.title.contains(filterQuery.trim(), ignoreCase = true) }
+    }
 
     LiquidGlassBottomSheet(onDismiss = onDismiss) {
         Column(modifier = Modifier.padding(bottom = 18.dp)) {
             Text(
-                text = "Add to playlist",
+                text = "Add to Spotify playlist",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.ExtraBold,
                 color = SpotifyTextPrimary,
@@ -884,13 +920,33 @@ fun AddToPlaylistBottomSheet(
             SheetActionItem(
                 icon = Icons.Rounded.Add,
                 iconTint = accent,
-                label = "New playlist (synced with Spotify)",
+                label = "New Spotify playlist",
                 onClick = { showCreateDialog = true }
             )
+            if (spotifyPlaylists.size > 5) {
+                OutlinedTextField(
+                    value = filterQuery,
+                    onValueChange = { filterQuery = it },
+                    singleLine = true,
+                    placeholder = { Text("Filter playlists...", color = SpotifyTextMuted, fontSize = 13.sp) },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = accent,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.18f),
+                        focusedTextColor = SpotifyTextPrimary,
+                        unfocusedTextColor = SpotifyTextPrimary,
+                        cursorColor = accent
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 6.dp)
+                )
+            }
             HorizontalDivider(color = Color.White.copy(alpha = 0.10f), modifier = Modifier.padding(vertical = 6.dp))
-            if (spotifyPlaylists.isEmpty() && playlists.isEmpty()) {
+            if (filteredSpotify.isEmpty() && playlists.isEmpty()) {
                 Text(
-                    text = "No playlists yet — tap 'New playlist' above.",
+                    text = if (filterQuery.isNotBlank()) "No playlists matching \"$filterQuery\"."
+                    else "No Spotify playlists yet — tap 'New Spotify playlist' above.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = SpotifyTextSecondary,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)
@@ -902,105 +958,45 @@ fun AddToPlaylistBottomSheet(
                         .heightIn(max = 420.dp)
                         .weight(1f, fill = false)
                 ) {
-                    if (spotifyPlaylists.isNotEmpty()) {
-                        item(key = "header_sp_playlists") {
-                            Text(
-                                text = "SPOTIFY PLAYLISTS",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.sp,
-                                color = accent,
-                                modifier = Modifier.padding(horizontal = 22.dp, vertical = 6.dp)
-                            )
-                        }
-                        items(spotifyPlaylists, key = { "sp_${it.id}" }) { pl ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 2.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .spotifyBounceClick(scaleDown = 0.965f, enable3DTilt = false) {
-                                        onSelectSpotifyPlaylist(pl)
-                                        onDismiss()
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val upgraded = remember(pl.thumbnailUrl) { upgradeThumbnailUrl(pl.thumbnailUrl, 180) }
-                                KacpifyArtwork(
-                                    url = upgraded,
-                                    fallbackUrl = pl.thumbnailUrl,
-                                    contentDescription = pl.title,
-                                    modifier = Modifier.size(48.dp),
-                                    shape = RoundedCornerShape(10.dp),
-                                    decodeSizePx = 144
-                                )
-                                Spacer(Modifier.width(14.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = pl.title,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = SpotifyTextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = pl.subtitle.ifBlank { "Spotify Playlist" },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = SpotifyTextSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                    items(filteredSpotify, key = { "sp_${it.id}" }) { pl ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 2.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .spotifyBounceClick(scaleDown = 0.965f, enable3DTilt = false) {
+                                    onSelectSpotifyPlaylist(pl)
+                                    onDismiss()
                                 }
-                            }
-                        }
-                    }
-
-                    if (playlists.isNotEmpty()) {
-                        item(key = "header_local_playlists") {
-                            Text(
-                                text = "LOCAL PLAYLISTS",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 1.sp,
-                                color = SpotifyTextSecondary,
-                                modifier = Modifier.padding(start = 22.dp, end = 22.dp, top = if (spotifyPlaylists.isNotEmpty()) 12.dp else 6.dp, bottom = 6.dp)
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val upgraded = remember(pl.thumbnailUrl) { upgradeThumbnailUrl(pl.thumbnailUrl, 180) }
+                            KacpifyArtwork(
+                                url = upgraded,
+                                fallbackUrl = pl.thumbnailUrl,
+                                contentDescription = pl.title,
+                                modifier = Modifier.size(48.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                decodeSizePx = 144
                             )
-                        }
-                        items(playlists, key = { "local_${it.id}" }) { pl ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 2.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .spotifyBounceClick(scaleDown = 0.965f, enable3DTilt = false) {
-                                        onSelectPlaylist(pl.id)
-                                        onDismiss()
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                PlaylistMosaicArt(
-                                    urls = pl.coverUrls,
-                                    modifier = Modifier.size(48.dp)
+                            Spacer(Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = pl.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = SpotifyTextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                                Spacer(Modifier.width(14.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = pl.name,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = SpotifyTextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "${pl.trackCount} songs",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = SpotifyTextSecondary
-                                    )
-                                }
+                                Text(
+                                    text = pl.subtitle.ifBlank { "Spotify Playlist" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SpotifyTextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -1030,10 +1026,16 @@ fun CreatePlaylistDialog(
     var name by remember { mutableStateOf("") }
     LiquidGlassDialog(onDismiss = onDismiss) {
         Text(
-            text = "Give your playlist a name",
+            text = "New Spotify playlist",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
             color = SpotifyTextPrimary
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "Creates directly on your Spotify account and syncs everywhere.",
+            style = MaterialTheme.typography.bodySmall,
+            color = SpotifyTextSecondary
         )
         Spacer(Modifier.height(14.dp))
         OutlinedTextField(
@@ -1071,16 +1073,18 @@ fun CreatePlaylistDialog(
 }
 
 @Composable
-fun RenamePlaylistDialog(
+fun EditPlaylistDialog(
     currentName: String,
+    currentDescription: String = "",
     onDismiss: () -> Unit,
-    onRename: (String) -> Unit
+    onSave: (String, String) -> Unit
 ) {
     val accent = LocalKacpifyAccent.current
     var name by remember(currentName) { mutableStateOf(currentName) }
+    var description by remember(currentDescription) { mutableStateOf(currentDescription) }
     LiquidGlassDialog(onDismiss = onDismiss) {
         Text(
-            text = "Rename playlist",
+            text = "Edit Spotify playlist",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
             color = SpotifyTextPrimary
@@ -1090,7 +1094,23 @@ fun RenamePlaylistDialog(
             value = name,
             onValueChange = { name = it },
             singleLine = true,
-            placeholder = { Text("Playlist name", color = SpotifyTextMuted) },
+            label = { Text("Name", color = SpotifyTextSecondary) },
+            shape = RoundedCornerShape(16.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = accent,
+                unfocusedBorderColor = Color.White.copy(alpha = 0.24f),
+                focusedTextColor = SpotifyTextPrimary,
+                unfocusedTextColor = SpotifyTextPrimary,
+                cursorColor = accent
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = description,
+            onValueChange = { description = it },
+            maxLines = 3,
+            label = { Text("Description (optional)", color = SpotifyTextSecondary) },
             shape = RoundedCornerShape(16.dp),
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = accent,
@@ -1111,11 +1131,24 @@ fun RenamePlaylistDialog(
             }
             Spacer(Modifier.width(6.dp))
             TextButton(
-                onClick = { if (name.isNotBlank()) onRename(name.trim()) },
-                enabled = name.isNotBlank() && name.trim() != currentName.trim()
+                onClick = { if (name.isNotBlank()) onSave(name.trim(), description.trim()) },
+                enabled = name.isNotBlank()
             ) {
                 Text("Save", color = accent, fontWeight = FontWeight.ExtraBold)
             }
         }
     }
+}
+
+@Composable
+fun RenamePlaylistDialog(
+    currentName: String,
+    onDismiss: () -> Unit,
+    onRename: (String) -> Unit
+) {
+    EditPlaylistDialog(
+        currentName = currentName,
+        onDismiss = onDismiss,
+        onSave = { newName, _ -> onRename(newName) }
+    )
 }

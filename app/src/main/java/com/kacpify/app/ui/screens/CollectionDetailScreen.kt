@@ -1,5 +1,6 @@
 package com.kacpify.app.ui.screens
 
+import android.content.Intent
 import android.graphics.drawable.BitmapDrawable
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -32,18 +33,30 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.outlined.AddCircleOutline
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -63,6 +76,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,14 +94,15 @@ import coil.request.SuccessResult
 import com.kacpify.app.data.model.CollectionDetail
 import com.kacpify.app.data.model.Track
 import com.kacpify.app.data.repository.MusicRepository
+import com.kacpify.app.ui.components.EditPlaylistDialog
 import com.kacpify.app.ui.components.EmptyOrErrorState
 import com.kacpify.app.ui.components.KacpifyArtwork
 import com.kacpify.app.ui.components.PlayPauseMorphIcon
 import com.kacpify.app.ui.components.PlaylistMosaicArt
-import com.kacpify.app.ui.components.RenamePlaylistDialog
 import com.kacpify.app.ui.components.TrackListShimmer
 import com.kacpify.app.ui.components.TrackRow
 import com.kacpify.app.ui.components.spotifyBounceClick
+import com.kacpify.app.ui.glass.LiquidGlassBottomSheet
 import com.kacpify.app.ui.glass.LiquidGlassDialog
 import com.kacpify.app.ui.glass.appleGlassSurface
 import com.kacpify.app.ui.theme.DownloadsGradientEnd
@@ -113,6 +128,14 @@ sealed interface CollectionMode {
     data object Downloads : CollectionMode
 }
 
+private enum class CollectionTrackSort(val label: String) {
+    DEFAULT("Default"),
+    TITLE_AZ("Title A–Z"),
+    ARTIST_AZ("Artist A–Z"),
+    SHORTEST("Shortest"),
+    LONGEST("Longest")
+}
+
 @Composable
 fun CollectionDetailScreen(
     mode: CollectionMode,
@@ -126,12 +149,14 @@ fun CollectionDetailScreen(
     refreshTick: Int = 0,
     onBack: () -> Unit,
     onPlayTracks: (List<Track>, Int, String, Boolean) -> Unit,
+    onPlayNextAll: (List<Track>) -> Unit = {},
     onTogglePlayPause: () -> Unit,
     onDownloadAll: (List<Track>) -> Unit,
     onSyncLikedSongs: () -> Unit = {},
+    onOpenRemoteCollection: (String) -> Unit = {},
     onShowToast: (String) -> Unit = {},
     onArtistClick: (String) -> Unit,
-    onTrackMoreClick: (Track, Long?, String?) -> Unit
+    onTrackMoreClick: (Track, Long?, String?, String?) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -146,6 +171,11 @@ fun CollectionDetailScreen(
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showToolsSheet by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var showSearchBar by remember { mutableStateOf(false) }
+    var trackSort by remember { mutableStateOf(CollectionTrackSort.DEFAULT) }
+    var reorderMode by remember { mutableStateOf(false) }
 
     val likedTracks by repository.observeLikedTracks().collectAsState(initial = emptyList())
     val downloadedTracks by repository.observeDownloadedTracks().collectAsState(initial = emptyList())
@@ -277,6 +307,21 @@ fun CollectionDetailScreen(
 
     val localPlId = (mode as? CollectionMode.LocalPlaylist)?.playlistId
     val tracks = detail?.tracks.orEmpty()
+    val visibleTracks = remember(tracks, searchQuery, trackSort) {
+        val filtered = if (searchQuery.isBlank()) {
+            tracks
+        } else {
+            val q = searchQuery.trim()
+            tracks.filter { it.title.contains(q, ignoreCase = true) || it.artist.contains(q, ignoreCase = true) }
+        }
+        when (trackSort) {
+            CollectionTrackSort.DEFAULT -> filtered
+            CollectionTrackSort.TITLE_AZ -> filtered.sortedBy { it.title.lowercase() }
+            CollectionTrackSort.ARTIST_AZ -> filtered.sortedBy { it.artist.lowercase() }
+            CollectionTrackSort.SHORTEST -> filtered.sortedBy { if (it.durationMs > 0L) it.durationMs else Long.MAX_VALUE }
+            CollectionTrackSort.LONGEST -> filtered.sortedByDescending { it.durationMs }
+        }
+    }
     val isThisCollectionPlaying = tracks.any { it.id == currentPlayingTrackId } && isCurrentlyPlaying
 
     // Scroll-reactive trigger for Floating Liquid Glass Top Bar
@@ -343,38 +388,41 @@ fun CollectionDetailScreen(
                                 Text("Sync Spotify", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
                             }
                         }
-                        if (remoteSpotifyPlaylistId != null && detail != null) {
+                        if (tracks.isNotEmpty()) {
                             Box(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .appleGlassSurface(cornerRadius = 20.dp, enabled = glassOn)
-                                    .spotifyBounceClick(scaleDown = 0.90f) { showRenameDialog = true },
+                                    .spotifyBounceClick(scaleDown = 0.90f) { showSearchBar = !showSearchBar },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Edit,
-                                    contentDescription = "Rename playlist",
-                                    tint = SpotifyTextPrimary,
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = "Filter songs",
+                                    tint = if (showSearchBar || searchQuery.isNotBlank()) accent else SpotifyTextPrimary,
                                     modifier = Modifier.size(19.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        if (detail != null && (remoteSpotifyPlaylistId != null || tracks.isNotEmpty())) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .appleGlassSurface(cornerRadius = 20.dp, enabled = glassOn)
+                                    .spotifyBounceClick(scaleDown = 0.90f) { showToolsSheet = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreVert,
+                                    contentDescription = "Playlist tools",
+                                    tint = SpotifyTextPrimary,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
                         if (mode is CollectionMode.LocalPlaylist) {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .appleGlassSurface(cornerRadius = 20.dp, enabled = glassOn)
-                                    .spotifyBounceClick(scaleDown = 0.90f) { showRenameDialog = true },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Edit,
-                                    contentDescription = "Rename playlist",
-                                    tint = SpotifyTextPrimary,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                            }
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(6.dp))
                             Box(
                                 modifier = Modifier
                                     .size(40.dp)
@@ -611,6 +659,101 @@ fun CollectionDetailScreen(
                             }
                         }
                     }
+
+                    // Legacy v1 local playlist one-tap Move to Spotify banner
+                    if (mode is CollectionMode.LocalPlaylist) {
+                        Spacer(Modifier.height(14.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(accent.copy(alpha = 0.16f))
+                                .spotifyBounceClick(scaleDown = 0.97f) {
+                                    scope.launch {
+                                        onShowToast("Moving playlist to your Spotify account...")
+                                        val spPlId = repository.migrateLegacyLocalPlaylistToSpotify(mode.playlistId)
+                                        if (spPlId != null) {
+                                            onShowToast("Moved to Spotify successfully!")
+                                            onBack()
+                                            onOpenRemoteCollection(spPlId)
+                                        } else {
+                                            onShowToast("Couldn't move right now — check connection")
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.Sync, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Move to Spotify", fontSize = 13.5.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
+                                Text("Legacy v1 local playlist — tap to sync permanently to Spotify", fontSize = 11.5.sp, color = SpotifyTextSecondary)
+                            }
+                        }
+                    }
+
+                    // In-playlist search & sort bar
+                    if (showSearchBar || searchQuery.isNotBlank() || trackSort != CollectionTrackSort.DEFAULT || reorderMode) {
+                        Spacer(Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                placeholder = { Text("Search in playlist...", color = SpotifyTextSecondary, fontSize = 13.sp) },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = accent,
+                                    unfocusedBorderColor = Color.White.copy(alpha = 0.18f),
+                                    focusedTextColor = SpotifyTextPrimary,
+                                    unfocusedTextColor = SpotifyTextPrimary,
+                                    cursorColor = accent
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color.White.copy(alpha = 0.10f))
+                                    .spotifyBounceClick(scaleDown = 0.94f) {
+                                        val entries = CollectionTrackSort.entries
+                                        trackSort = entries[(trackSort.ordinal + 1) % entries.size]
+                                    }
+                                    .padding(horizontal = 11.dp, vertical = 13.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.SwapVert, contentDescription = "Sort", tint = accent, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(trackSort.label, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            }
+                        }
+                    }
+                    if (reorderMode && remoteSpotifyPlaylistId != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(accent.copy(alpha = 0.16f))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Reorder mode • Syncs live to Spotify", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = accent)
+                            Text(
+                                text = "Done",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White,
+                                modifier = Modifier.clickable { reorderMode = false }
+                            )
+                        }
+                    }
                 }
             }
 
@@ -641,17 +784,69 @@ fun CollectionDetailScreen(
                     }
                 }
                 else -> {
-                    itemsIndexed(detail.tracks, key = { idx, t -> "${t.id}_$idx" }) { index, track ->
-                        TrackRow(
-                            track = track,
-                            isPlaying = track.id == currentPlayingTrackId,
-                            isLiked = track.id in likedTrackIds,
-                            isDownloaded = track.id in downloadedTrackIds,
-                            downloadProgress = activeDownloads[track.id],
-                            trackNumber = if (detail.isAlbum) index + 1 else null,
-                            onClick = { onPlayTracks(detail.tracks, index, detail.title, false) },
-                            onMoreClick = { onTrackMoreClick(track, localPlId, remoteSpotifyPlaylistId) }
-                        )
+                    itemsIndexed(visibleTracks, key = { idx, t -> "${t.id}_$idx" }) { index, track ->
+                        val itemUid = detail.trackUids[track.id]
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                TrackRow(
+                                    track = track,
+                                    isPlaying = track.id == currentPlayingTrackId,
+                                    isLiked = track.id in likedTrackIds,
+                                    isDownloaded = track.id in downloadedTrackIds,
+                                    downloadProgress = activeDownloads[track.id],
+                                    trackNumber = if (detail.isAlbum) index + 1 else null,
+                                    onClick = { onPlayTracks(visibleTracks, index, detail.title, false) },
+                                    onMoreClick = { onTrackMoreClick(track, localPlId, remoteSpotifyPlaylistId, itemUid) }
+                                )
+                            }
+                            if (reorderMode && remoteSpotifyPlaylistId != null && itemUid != null && trackSort == CollectionTrackSort.DEFAULT && searchQuery.isBlank()) {
+                                if (index > 0) {
+                                    val prevUid = detail.trackUids[visibleTracks[index - 1].id]
+                                    IconButton(
+                                        onClick = {
+                                            if (prevUid != null) {
+                                                scope.launch {
+                                                    val ok = repository.reorderSpotifyPlaylistTrack(
+                                                        spotifyPlaylistId = remoteSpotifyPlaylistId,
+                                                        itemUid = itemUid,
+                                                        beforeUid = prevUid
+                                                    )
+                                                    if (ok) loadRemote(silent = true)
+                                                    else onShowToast("Couldn't reorder track")
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move up", tint = accent, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                if (index < visibleTracks.lastIndex) {
+                                    val nextUid = detail.trackUids[visibleTracks[index + 1].id]
+                                    IconButton(
+                                        onClick = {
+                                            if (nextUid != null) {
+                                                scope.launch {
+                                                    val ok = repository.reorderSpotifyPlaylistTrack(
+                                                        spotifyPlaylistId = remoteSpotifyPlaylistId,
+                                                        itemUid = itemUid,
+                                                        afterUid = nextUid
+                                                    )
+                                                    if (ok) loadRemote(silent = true)
+                                                    else onShowToast("Couldn't reorder track")
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.ArrowDownward, contentDescription = "Move down", tint = accent, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -717,25 +912,117 @@ fun CollectionDetailScreen(
             }
         }
 
+        if (showToolsSheet && detail != null) {
+            LiquidGlassBottomSheet(onDismiss = { showToolsSheet = false }) {
+                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Text(
+                        text = detail.title,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Black,
+                        color = SpotifyTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                    if (remoteSpotifyPlaylistId != null || mode is CollectionMode.LocalPlaylist) {
+                        CollectionToolRow(Icons.Rounded.Edit, "Edit name & description", accent) {
+                            showToolsSheet = false
+                            showRenameDialog = true
+                        }
+                    }
+                    if (remoteSpotifyPlaylistId != null && detail.trackUids.isNotEmpty()) {
+                        CollectionToolRow(Icons.Rounded.SwapVert, if (reorderMode) "Exit track reorder mode" else "Reorder tracks on Spotify", accent) {
+                            showToolsSheet = false
+                            trackSort = CollectionTrackSort.DEFAULT
+                            searchQuery = ""
+                            reorderMode = !reorderMode
+                        }
+                    }
+                    if (remoteSpotifyPlaylistId != null) {
+                        CollectionToolRow(Icons.Rounded.CleaningServices, "Remove duplicate tracks on Spotify", accent) {
+                            showToolsSheet = false
+                            scope.launch {
+                                onShowToast("Scanning playlist for duplicates...")
+                                val removed = repository.removeDuplicateTracksFromSpotifyPlaylist(remoteSpotifyPlaylistId)
+                                if (removed > 0) {
+                                    loadRemote(silent = true)
+                                    onShowToast("Removed $removed duplicate track(s) on Spotify")
+                                } else {
+                                    onShowToast("No duplicate tracks found")
+                                }
+                            }
+                        }
+                    }
+                    if (tracks.isNotEmpty()) {
+                        CollectionToolRow(Icons.Rounded.ContentCopy, "Duplicate as new Spotify playlist", SpotifyTextPrimary) {
+                            showToolsSheet = false
+                            scope.launch {
+                                onShowToast("Copying \"${detail.title}\" to Spotify...")
+                                val newId = repository.duplicateCollectionToSpotify(detail.title, tracks)
+                                if (newId != null) {
+                                    onShowToast("Created \"${detail.title} (Copy)\" on Spotify")
+                                    onOpenRemoteCollection(newId)
+                                } else {
+                                    onShowToast("Queued playlist copy for Spotify sync")
+                                }
+                            }
+                        }
+                        CollectionToolRow(Icons.AutoMirrored.Rounded.PlaylistPlay, "Play next (all ${tracks.size} songs)", SpotifyTextPrimary) {
+                            showToolsSheet = false
+                            onPlayNextAll(tracks)
+                            onShowToast("Added ${tracks.size} songs to Play Next")
+                        }
+                        CollectionToolRow(Icons.Rounded.Share, "Export tracklist as text", SpotifyTextPrimary) {
+                            showToolsSheet = false
+                            val body = buildString {
+                                appendLine(detail.title)
+                                appendLine()
+                                tracks.forEachIndexed { idx, t ->
+                                    appendLine("${idx + 1}. ${t.title} — ${t.artist}")
+                                }
+                            }
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, body)
+                            }
+                            context.startActivity(Intent.createChooser(intent, "Export tracklist"))
+                        }
+                    }
+                    if (remoteSpotifyPlaylistId != null) {
+                        CollectionToolRow(Icons.Rounded.Delete, "Delete / Unfollow on Spotify", SpotifyError) {
+                            showToolsSheet = false
+                            scope.launch {
+                                repository.deleteOrUnfollowSpotifyPlaylist(remoteSpotifyPlaylistId)
+                                onShowToast("Removed \"${detail.title}\" from Spotify")
+                                onBack()
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                }
+            }
+        }
+
         if (showRenameDialog && detail != null) {
-            RenamePlaylistDialog(
+            EditPlaylistDialog(
                 currentName = detail.title,
+                currentDescription = detail.description.orEmpty(),
                 onDismiss = { showRenameDialog = false },
-                onRename = { newName ->
+                onSave = { newName, newDesc ->
                     showRenameDialog = false
                     scope.launch {
                         when {
                             mode is CollectionMode.LocalPlaylist -> {
-                                repository.renamePlaylist(mode.playlistId, newName)
-                                onShowToast("Renamed playlist to \"$newName\"")
+                                repository.renamePlaylist(mode.playlistId, newName, newDesc)
+                                onShowToast("Updated playlist")
                             }
                             remoteSpotifyPlaylistId != null -> {
-                                val ok = repository.renameSpotifyPlaylist(remoteSpotifyPlaylistId, newName)
+                                val ok = repository.renameSpotifyPlaylist(remoteSpotifyPlaylistId, newName, newDesc)
                                 if (ok) {
-                                    remoteDetail = remoteDetail?.copy(title = newName)
-                                    onShowToast("Renamed \"$newName\" on Kacpify & Spotify")
+                                    remoteDetail = remoteDetail?.copy(title = newName, description = newDesc.takeIf { it.isNotBlank() })
+                                    onShowToast("Updated \"$newName\" on Spotify")
                                 } else {
-                                    onShowToast("Couldn't rename playlist (only your own Spotify playlists can be edited)")
+                                    onShowToast("Couldn't edit playlist (only your own Spotify playlists can be edited)")
                                 }
                             }
                         }
@@ -772,5 +1059,26 @@ fun CollectionDetailScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CollectionToolRow(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .spotifyBounceClick(scaleDown = 0.97f, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(14.dp))
+        Text(label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = SpotifyTextPrimary)
     }
 }

@@ -1,8 +1,19 @@
 package com.kacpify.app
 
+import com.google.gson.JsonParser
+import com.kacpify.app.data.local.AppAccentColor
+import com.kacpify.app.data.local.AppFontStyle
+import com.kacpify.app.data.local.AppThemeMode
+import com.kacpify.app.data.local.EqPreset
+import com.kacpify.app.data.local.KacpifySettings
+import com.kacpify.app.data.local.KacpifySettingsCodec
+import com.kacpify.app.data.local.NowPlayingLayout
 import com.kacpify.app.data.local.PerformanceMode
+import com.kacpify.app.data.local.SeekbarStyle
+import com.kacpify.app.data.local.TrackSwipeAction
 import com.kacpify.app.data.model.Track
 import com.kacpify.app.data.spotify.RealSpotifyWrappedBundle
+import com.kacpify.app.data.spotify.SpclientPlaylistPayloads
 import com.kacpify.app.data.spotify.SpotifyLikeSyncMerger
 import com.kacpify.app.data.spotify.SpotifyPathfinderParser
 import com.kacpify.app.data.spotify.SpotifySession
@@ -511,5 +522,191 @@ class KacpifySyncAndUpdaterTest {
         assertEquals("https://i.scdn.co/image/real-avatar", stats.topArtists.first().avatarUrl)
         assertEquals("Synthwave", stats.topGenre)
         assertEquals(15, stats.totalMinutes)
+    }
+
+    // ======================== KACPIFY 2.0 SPCLIENT PAYLOAD SCHEMA TESTS ========================
+
+    @Test
+    fun spclientPayloads_createPlaylistMatchesExactProtobufJsonWithoutTopLevelInfo() {
+        val raw = SpclientPlaylistPayloads.createPlaylistBody("Night Drive", "Late synthwave")
+        val json = JsonParser.parseString(raw).asJsonObject
+
+        assertTrue(json.has("ops"))
+        assertFalse("POST /playlist/v2/playlist must not include top-level info", json.has("info"))
+        assertFalse(json.has("deltas"))
+
+        val op = json.getAsJsonArray("ops").first().asJsonObject
+        assertEquals("UPDATE_LIST_ATTRIBUTES", op.get("kind").asString)
+        val newAttrs = op.getAsJsonObject("updateListAttributes").getAsJsonObject("newAttributes")
+        assertFalse("Empty noValue array must be omitted", newAttrs.has("noValue"))
+        assertFalse("Empty formatAttributes array must be omitted", newAttrs.has("formatAttributes"))
+        val values = newAttrs.getAsJsonObject("values")
+        assertEquals("Night Drive", values.get("name").asString)
+        assertEquals("Late synthwave", values.get("description").asString)
+    }
+
+    @Test
+    fun spclientPayloads_rootlistAndUpdateAttributesWrapDeltasProperly() {
+        val addRaw = SpclientPlaylistPayloads.rootlistAddBody("spotify:playlist:abc123", timestampMs = 1700000000000L)
+        val addJson = JsonParser.parseString(addRaw).asJsonObject
+        val addDelta = addJson.getAsJsonArray("deltas").first().asJsonObject
+        assertEquals("WEBPLAYER", addDelta.getAsJsonObject("info").getAsJsonObject("source").get("client").asString)
+        val addOp = addDelta.getAsJsonArray("ops").first().asJsonObject
+        assertEquals("ADD", addOp.get("kind").asString)
+        assertTrue(addOp.getAsJsonObject("add").get("addFirst").asBoolean)
+
+        val remRaw = SpclientPlaylistPayloads.rootlistRemoveBody("spotify:playlist:abc123")
+        val remOp = JsonParser.parseString(remRaw).asJsonObject
+            .getAsJsonArray("deltas").first().asJsonObject
+            .getAsJsonArray("ops").first().asJsonObject
+        assertEquals("REM", remOp.get("kind").asString)
+        assertTrue(remOp.getAsJsonObject("rem").get("itemsAsKey").asBoolean)
+
+        val clearDescRaw = SpclientPlaylistPayloads.updateListAttributesBody("Renamed", description = "")
+        val clearAttrs = JsonParser.parseString(clearDescRaw).asJsonObject
+            .getAsJsonArray("deltas").first().asJsonObject
+            .getAsJsonArray("ops").first().asJsonObject
+            .getAsJsonObject("updateListAttributes").getAsJsonObject("newAttributes")
+        assertEquals("LIST_DESCRIPTION", clearAttrs.getAsJsonArray("noValue").first().asString)
+    }
+
+    // ======================== KACPIFY 2.0 PATHFINDER UID & USERNAME TESTS ========================
+
+    @Test
+    fun pathfinderParser_extractsOwnerUsernameAndPerTrackUidsInPlaylistV2() {
+        val rawPlaylist = """
+            {
+              "data": {
+                "playlistV2": {
+                  "__typename": "Playlist",
+                  "name": "Kacpify Mix",
+                  "description": "<b>Pure</b> native",
+                  "ownerV2": {
+                    "data": {
+                      "name": "Kacper",
+                      "uri": "spotify:user:31kacpifyuser99"
+                    }
+                  },
+                  "content": {
+                    "totalCount": 1,
+                    "items": [
+                      {
+                        "uid": "a1b2c3d4e5f60718",
+                        "itemV2": {
+                          "data": {
+                            "__typename": "Track",
+                            "uri": "spotify:track:6GyFP1nfCDB8lbD2bG0Hq9",
+                            "name": "Midnight City",
+                            "artists": { "items": [{ "uri": "spotify:artist:63MQldklfxkjYDoUE4Tppz", "profile": { "name": "M83" } }] },
+                            "albumOfTrack": { "uri": "spotify:album:6R0ynY7RF20ofs9GJR5TXR", "name": "Hurry Up, We're Dreaming" },
+                            "duration": { "totalMilliseconds": 243960 }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val detail = SpotifyPathfinderParser.parsePlaylistV2(rawPlaylist, "sp_pl:testPl1")
+        assertNotNull(detail)
+        assertEquals("31kacpifyuser99", detail?.ownerUsername)
+        assertEquals("Pure native", detail?.description)
+        assertEquals(1, detail?.tracks?.size)
+        assertEquals("a1b2c3d4e5f60718", detail?.trackUids?.get("sp:6GyFP1nfCDB8lbD2bG0Hq9"))
+
+        val rawProfile = """
+            {
+              "data": {
+                "me": {
+                  "profile": {
+                    "name": "Kacper Display",
+                    "uri": "spotify:user:31kacpifyuser99"
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val profile = SpotifyPathfinderParser.parseProfileAttributes(rawProfile)
+        assertNotNull(profile)
+        assertEquals("31kacpifyuser99", profile?.id)
+        assertEquals("Kacper Display", profile?.displayName)
+    }
+
+    // ======================== KACPIFY 2.0 SETTINGS CODEC & UPDATER FLAVOR TESTS ========================
+
+    @Test
+    fun settingsCodec_roundTripsAndClampsOutOfRangeValuesSafely() {
+        val original = KacpifySettings(
+            themeMode = AppThemeMode.AMOLED_BLACK,
+            accentColor = AppAccentColor.CRIMSON_ROSE,
+            customAccentHex = "#FF4D8D",
+            nowPlayingLayout = NowPlayingLayout.VINYL_SPIN,
+            seekbarStyle = SeekbarStyle.SEGMENTED,
+            appFontStyle = AppFontStyle.MONO,
+            eqEnabled = true,
+            eqPreset = EqPreset.BASS_BOOST,
+            eqBandLevelsMb = listOf(600, 400, 0, 100, 200),
+            bassBoostStrength = 750,
+            crossfadeSeconds = 6,
+            playbackSpeed = 1.25f,
+            playbackPitch = 0.9f,
+            swipeRightAction = TrackSwipeAction.ADD_TO_QUEUE,
+            lyricsOffsetMs = -300L
+        )
+        val encoded = KacpifySettingsCodec.encode(original)
+        val restored = KacpifySettingsCodec.decodeOrNull(encoded)
+        assertNotNull(restored)
+        assertEquals(original.themeMode, restored?.themeMode)
+        assertEquals(original.customAccentHex, restored?.customAccentHex)
+        assertEquals(original.nowPlayingLayout, restored?.nowPlayingLayout)
+        assertEquals(original.seekbarStyle, restored?.seekbarStyle)
+        assertEquals(original.eqBandLevelsMb, restored?.eqBandLevelsMb)
+        assertEquals(original.crossfadeSeconds, restored?.crossfadeSeconds)
+        assertEquals(original.swipeRightAction, restored?.swipeRightAction)
+        assertEquals(original.lyricsOffsetMs, restored?.lyricsOffsetMs)
+        assertEquals(0xFFFF4D8DL, restored?.resolvedAccentHex)
+
+        val clamped = KacpifySettings(
+            playbackSpeed = 9.0f,
+            playbackPitch = 0.1f,
+            crossfadeSeconds = 99,
+            bassBoostStrength = 5000,
+            lyricsOffsetMs = 99_000L,
+            glassOpacity = 4.0f,
+            eqBandLevelsMb = listOf(9999)
+        ).sanitized()
+        assertEquals(2.0f, clamped.playbackSpeed, 0.001f)
+        assertEquals(0.5f, clamped.playbackPitch, 0.001f)
+        assertEquals(12, clamped.crossfadeSeconds)
+        assertEquals(1000, clamped.bassBoostStrength)
+        assertEquals(2000L, clamped.lyricsOffsetMs)
+        assertEquals(1.0f, clamped.glassOpacity, 0.001f)
+        assertEquals(5, clamped.eqBandLevelsMb.size)
+        assertNull(KacpifySettings.parseCustomHexOrNull("not-a-hex"))
+        assertNull(KacpifySettingsCodec.decodeOrNull("{broken"))
+    }
+
+    @Test
+    fun updater_comparesV2SemverAndSelectsMatchingFlavorAsset() {
+        assertTrue(AppVersionComparator.isNewer("v2.0.0", "1.1.5"))
+        assertTrue(AppVersionComparator.isNewer("v2.0.1", "2.0.0"))
+        assertFalse(AppVersionComparator.isNewer("v2.0.0", "2.0.0"))
+
+        val assets = listOf(
+            "checksums.txt" to "https://example.com/checksums.txt",
+            "Kacpify-debug.apk" to "https://example.com/Kacpify-debug.apk",
+            "Kacpify-release.apk" to "https://example.com/Kacpify-release.apk"
+        )
+        assertEquals(
+            "Kacpify-release.apk",
+            AppVersionComparator.selectBestApkAsset(assets, isDebugBuild = false)?.first
+        )
+        assertEquals(
+            "Kacpify-debug.apk",
+            AppVersionComparator.selectBestApkAsset(assets, isDebugBuild = true)?.first
+        )
     }
 }

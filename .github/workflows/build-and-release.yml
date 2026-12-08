@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional release tag (e.g. v1.2.0). Defaults to v1.1.<run_number>.'
+        description: 'Optional release tag (e.g. v2.0.0). Defaults to v2.0.<patch>.'
         required: false
 
 permissions:
@@ -28,10 +28,12 @@ jobs:
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="v1.1.${GITHUB_RUN_NUMBER}"
+            PATCH=$((GITHUB_RUN_NUMBER - 6))
+            if [ "$PATCH" -lt 0 ]; then PATCH=0; fi
+            TAG="v2.0.${PATCH}"
           fi
           CLEAN_VER="${TAG#v}"
-          VER_CODE=$((100 + GITHUB_RUN_NUMBER))
+          VER_CODE=$((2000 + GITHUB_RUN_NUMBER))
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version_name=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VER_CODE}" >> "$GITHUB_OUTPUT"
@@ -45,14 +47,16 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode release keystore (if configured)
+      - name: Decode permanent release keystore
         env:
           KEYSTORE_B64: ${{ secrets.KACPIFY_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/kacpify-release.jks"
-            echo "KACPIFY_KEYSTORE_PATH=$RUNNER_TEMP/kacpify-release.jks" >> "$GITHUB_ENV"
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Missing KACPIFY_KEYSTORE_BASE64 secret! Refusing to sign release with ephemeral debug key."
+            exit 1
           fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/kacpify-release.jks"
+          echo "KACPIFY_KEYSTORE_PATH=$RUNNER_TEMP/kacpify-release.jks" >> "$GITHUB_ENV"
 
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --no-configuration-cache
@@ -68,11 +72,18 @@ jobs:
           ./gradlew assembleDebug --no-configuration-cache
           ./gradlew assembleRelease --no-configuration-cache
 
-      - name: Prepare APK artifacts
+      - name: Prepare & verify APK artifacts
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk dist/Kacpify-release.apk
           cp app/build/outputs/apk/debug/app-debug.apk dist/Kacpify-debug.apk
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          CERT_OUT="$("$APKSIGNER" verify --print-certs dist/Kacpify-release.apk)"
+          echo "$CERT_OUT"
+          if echo "$CERT_OUT" | grep -qi "CN=Android Debug"; then
+            echo "::error::Release APK was signed with Android Debug certificate! Aborting."
+            exit 1
+          fi
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4

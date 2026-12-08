@@ -2,6 +2,8 @@ package com.kacpify.app.data.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -18,6 +20,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 
 /**
  * Pure-Kotlin semantic version comparator (unit-tested).
@@ -50,6 +53,22 @@ object AppVersionComparator {
         }
         return false
     }
+    /**
+     * Picks the right APK asset for the currently installed flavor (`debug` vs `release`)
+     * so `com.kacpify.app` never tries to install a `.debug` APK or vice versa.
+     */
+    fun selectBestApkAsset(
+        assets: List<Pair<String, String>>,
+        isDebugBuild: Boolean
+    ): Pair<String, String>? {
+        val apks = assets.filter { (name, url) ->
+            name.endsWith(".apk", ignoreCase = true) && url.isNotBlank()
+        }
+        if (apks.isEmpty()) return null
+        val preferredToken = if (isDebugBuild) "debug" else "release"
+        return apks.firstOrNull { (name, _) -> name.contains(preferredToken, ignoreCase = true) }
+            ?: apks.firstOrNull()
+    }
 }
 
 data class AppUpdateRelease(
@@ -65,7 +84,7 @@ data class AppUpdateRelease(
 sealed interface UpdateDownloadState {
     data object Idle : UpdateDownloadState
     data class Downloading(val progress: Float, val downloadedBytes: Long, val totalBytes: Long) : UpdateDownloadState
-    data class ReadyToInstall(val apkFile: File) : UpdateDownloadState
+    data class ReadyToInstall(val apkFile: File, val signatureCompatible: Boolean = true) : UpdateDownloadState
     data class Error(val message: String) : UpdateDownloadState
 }
 
@@ -120,28 +139,23 @@ class AppUpdater(
                 var chosenUrl = ""
                 var chosenSize = 0L
                 if (assets != null) {
-                    // Prefer release APK over debug APK
-                    var fallbackUrl = ""
-                    var fallbackSize = 0L
+                    val assetEntries = mutableListOf<Triple<String, String, Long>>()
                     for (el in assets) {
                         val obj = el.asJsonObject
                         val name = obj.get("name")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
                         val dlUrl = obj.get("browser_download_url")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
                         val size = obj.get("size")?.takeIf { !it.isJsonNull }?.asLong ?: 0L
                         if (name.endsWith(".apk", ignoreCase = true) && dlUrl.isNotBlank()) {
-                            if (name.contains("release", ignoreCase = true)) {
-                                chosenUrl = dlUrl
-                                chosenSize = size
-                                break
-                            } else if (fallbackUrl.isBlank()) {
-                                fallbackUrl = dlUrl
-                                fallbackSize = size
-                            }
+                            assetEntries.add(Triple(name, dlUrl, size))
                         }
                     }
-                    if (chosenUrl.isBlank()) {
-                        chosenUrl = fallbackUrl
-                        chosenSize = fallbackSize
+                    val picked = AppVersionComparator.selectBestApkAsset(
+                        assets = assetEntries.map { it.first to it.second },
+                        isDebugBuild = BuildConfig.DEBUG
+                    )
+                    if (picked != null) {
+                        chosenUrl = picked.second
+                        chosenSize = assetEntries.firstOrNull { it.second == picked.second }?.third ?: 0L
                     }
                 }
 
@@ -215,12 +229,54 @@ class AppUpdater(
                 throw IOException("Downloaded APK appears incomplete")
             }
 
-            _downloadState.value = UpdateDownloadState.ReadyToInstall(targetFile)
+            val sigOk = isApkSignatureCompatible(targetFile)
+            _downloadState.value = UpdateDownloadState.ReadyToInstall(targetFile, signatureCompatible = sigOk)
             targetFile
         } catch (e: Throwable) {
             _downloadState.value = UpdateDownloadState.Error(e.message ?: "Download failed")
             null
         }
+    }
+
+    /**
+     * Checks whether [apkFile] carries a signing certificate matching the currently installed Kacpify
+     * package so we can detect one-time key migration cleanly BEFORE Android's opaque "App not installed".
+     */
+    @Suppress("DEPRECATION")
+    fun isApkSignatureCompatible(apkFile: File): Boolean = runCatching {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val installedInfo = pm.getPackageInfo(context.packageName, flags)
+        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags) ?: return@runCatching true
+        if (archiveInfo.packageName != context.packageName) return@runCatching true
+        val installedDigests = extractCertSha256Set(installedInfo)
+        val archiveDigests = extractCertSha256Set(archiveInfo)
+        if (installedDigests.isEmpty() || archiveDigests.isEmpty()) return@runCatching true
+        installedDigests.any { it in archiveDigests }
+    }.getOrDefault(true)
+
+    @Suppress("DEPRECATION")
+    private fun extractCertSha256Set(info: PackageInfo): Set<String> {
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo ?: return emptySet()
+            if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners else signingInfo.signingCertificateHistory
+        } else {
+            info.signatures
+        } ?: return emptySet()
+        val md = MessageDigest.getInstance("SHA-256")
+        return sigs.map { sig ->
+            md.digest(sig.toByteArray()).joinToString(":") { b -> "%02X".format(b) }
+        }.toSet()
+    }
+
+    fun launchUninstallCurrentApp(activityContext: Context) {
+        val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { activityContext.startActivity(intent) }
     }
 
     fun resetDownloadState() {

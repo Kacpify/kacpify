@@ -259,6 +259,36 @@ interface KacpifyDao {
 
     @Query("UPDATE pending_spotify_likes SET retryCount = retryCount + 1, updatedAt = :updatedAt WHERE trackId = :trackId")
     suspend fun markPendingSpotifyLikeRetried(trackId: String, updatedAt: Long)
+
+    // --- Pending Two-Way Spotify Library & Playlist Mutations Outbox (v4) ---
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPendingMutation(item: PendingSpotifyMutationEntity): Long
+
+    @Query("SELECT * FROM pending_spotify_mutations ORDER BY createdAt ASC")
+    suspend fun getAllPendingMutations(): List<PendingSpotifyMutationEntity>
+
+    @Query("SELECT COUNT(*) FROM pending_spotify_mutations")
+    fun observePendingMutationCount(): Flow<Int>
+
+    @Query("DELETE FROM pending_spotify_mutations WHERE id = :id")
+    suspend fun deletePendingMutation(id: Long)
+
+    @Query("UPDATE pending_spotify_mutations SET retryCount = retryCount + 1 WHERE id = :id")
+    suspend fun markPendingMutationRetried(id: Long)
+
+    @Query("SELECT * FROM playlists ORDER BY createdAt DESC")
+    suspend fun getPlaylistsOnce(): List<PlaylistEntity>
+
+    @Query(
+        """
+        SELECT t.* FROM tracks t
+        INNER JOIN playlist_tracks pt ON t.id = pt.trackId
+        WHERE pt.playlistId = :playlistId
+        ORDER BY pt.position ASC, pt.addedAt ASC
+        """
+    )
+    suspend fun getLocalPlaylistTracksOnce(playlistId: Long): List<TrackEntity>
 }
 
 data class LikedTrackKeys(

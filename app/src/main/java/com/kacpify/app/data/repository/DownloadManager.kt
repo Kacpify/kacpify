@@ -1,6 +1,8 @@
 package com.kacpify.app.data.repository
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.kacpify.app.data.local.KacpifyDao
 import com.kacpify.app.data.local.SettingsStore
 import com.kacpify.app.data.local.toEntity
@@ -39,14 +41,24 @@ class DownloadManager(
     private fun safeFileName(trackId: String): String =
         trackId.replace(Regex("[^A-Za-z0-9_-]"), "_")
 
-    fun downloadTrack(track: Track) {
+    fun isOnWifi(): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return@runCatching true
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return@runCatching false
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }.getOrDefault(true)
+
+    fun downloadTrack(track: Track, bypassWifiCheck: Boolean = false) {
         if (_activeDownloads.value.containsKey(track.id)) return
         scope.launch {
+            val settings = settingsStore.getCurrent()
+            if (settings.offlineMode) return@launch
+            if (!bypassWifiCheck && settings.wifiOnlyDownloads && !isOnWifi()) return@launch
             _activeDownloads.update { it + (track.id to 0f) }
             val safeId = safeFileName(track.id)
             try {
                 dao.upsertTrackMetadata(track.toEntity())
-                val settings = settingsStore.getCurrent()
                 val ytVideoId = matcher.resolveYtVideoId(track, strictStudioOnly = settings.strictOfficialSongs)
                 val stream = streamResolver.resolveAudioStream(
                     videoId = ytVideoId,

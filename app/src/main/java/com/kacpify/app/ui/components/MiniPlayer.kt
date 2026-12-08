@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.SkipNext
@@ -57,6 +58,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kacpify.app.data.local.MiniPlayerProgressPos
+import com.kacpify.app.data.local.MiniPlayerStyle
 import com.kacpify.app.player.PlaybackUiState
 import com.kacpify.app.ui.glass.LiquidGlassTier
 import com.kacpify.app.ui.glass.liquidGlass
@@ -64,6 +67,7 @@ import com.kacpify.app.ui.glass.rememberGlassTouchState
 import com.kacpify.app.ui.theme.LocalAnimationsEnabled
 import com.kacpify.app.ui.theme.LocalArtworkCornerStyle
 import com.kacpify.app.ui.theme.LocalKacpifyAccent
+import com.kacpify.app.ui.theme.LocalKacpifySettings
 import com.kacpify.app.ui.theme.LocalMotionIntensity
 import com.kacpify.app.ui.theme.SpotifyTextPrimary
 import com.kacpify.app.ui.theme.SpotifyTextSecondary
@@ -86,9 +90,12 @@ fun SpotifyMiniPlayer(
 ) {
     val track = state.currentTrack ?: return
     val accent = LocalKacpifyAccent.current
+    val settings = LocalKacpifySettings.current
     val animationsOn = LocalAnimationsEnabled.current
     val motion = LocalMotionIntensity.current
     val artCorner = LocalArtworkCornerStyle.current.miniPlayerDp
+    val isDocked = settings.miniPlayerStyle == MiniPlayerStyle.DOCKED_BAR
+    val isCompact = settings.miniPlayerStyle == MiniPlayerStyle.COMPACT_SLIM
     val haptics = rememberKacpifyHaptics()
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -113,8 +120,9 @@ fun SpotifyMiniPlayer(
     val expandThresholdPx = with(density) { 54.dp.toPx() }
     val touchSlopPx = with(density) { 10.dp.toPx() }
 
+    val pillCorner = if (isDocked) 0.dp else if (isCompact) 16.dp else 22.dp
     val glassStyle = rememberKacpifyGlassStyle(
-        cornerRadius = 22.dp,
+        cornerRadius = pillCorner,
         dynamicAuraColor = bgColor,
         blurScale = 1.15f,
         surfaceAlpha = 0.17f,
@@ -125,7 +133,10 @@ fun SpotifyMiniPlayer(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .padding(
+                horizontal = if (isDocked) 0.dp else 16.dp,
+                vertical = if (isDocked) 0.dp else 4.dp
+            )
     ) {
         // Peeking skip direction indicators behind the sliding Liquid Glass pill
         val curX = dragOffsetX.value
@@ -167,12 +178,12 @@ fun SpotifyMiniPlayer(
                     scaleY = liftScale
                 }
                 .then(
-                    if (glass) {
+                    if (glass && !isDocked) {
                         Modifier.liquidGlass(enabled = true, style = glassStyle, touchState = touchState)
                     } else {
                         Modifier
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(bgColor)
+                            .clip(RoundedCornerShape(if (isDocked) 0.dp else 18.dp))
+                            .background(bgColor.copy(alpha = if (isDocked) 0.96f else 1f))
                     }
                 )
                 .spotifyBounceClick(
@@ -265,10 +276,27 @@ fun SpotifyMiniPlayer(
                     }
                 }
         ) {
+            if (settings.miniPlayerProgressPos == MiniPlayerProgressPos.TOP) {
+                MiniPlayerProgressFilament(
+                    fallbackPosMs = state.positionMs,
+                    fallbackDurMs = state.durationMs,
+                    accentColor = accent,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = if (isDocked) 0.dp else 12.dp, end = if (isDocked) 0.dp else 12.dp, top = 2.dp)
+                        .height(2.4.dp)
+                )
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 7.dp),
+                    .padding(
+                        start = 10.dp,
+                        end = 6.dp,
+                        top = if (isCompact) 5.dp else 8.dp,
+                        bottom = if (isCompact) 5.dp else 7.dp
+                    ),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AnimatedContent(
@@ -286,18 +314,19 @@ fun SpotifyMiniPlayer(
                     label = "miniTrackSlide"
                 ) { t ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        val artShape = if (artCorner >= 500) CircleShape else RoundedCornerShape(artCorner.coerceAtLeast(4).dp)
                         KacpifyArtwork(
                             url = t.cardThumbnailUrl,
                             fallbackUrl = t.thumbnailUrl,
                             contentDescription = t.title,
-                            modifier = Modifier.size(42.dp),
-                            shape = RoundedCornerShape(artCorner.coerceAtLeast(8).dp)
+                            modifier = Modifier.size(if (isCompact) 34.dp else 42.dp),
+                            shape = artShape
                         )
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = t.title,
-                                fontSize = 13.5.sp,
+                                fontSize = if (isCompact) 12.5.sp else 13.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = SpotifyTextPrimary,
                                 maxLines = 1,
@@ -305,7 +334,7 @@ fun SpotifyMiniPlayer(
                             )
                             Text(
                                 text = t.artist,
-                                fontSize = 12.sp,
+                                fontSize = if (isCompact) 11.sp else 12.sp,
                                 color = SpotifyTextSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -314,22 +343,33 @@ fun SpotifyMiniPlayer(
                     }
                 }
 
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(2.dp))
 
-                LikeBurstIconButton(
-                    isLiked = isLiked,
-                    onToggle = onToggleLike,
-                    iconSize = 22.dp,
-                    activeColor = accent,
-                    inactiveColor = SpotifyTextPrimary
-                )
+                if (settings.miniPlayerShowLikeButton) {
+                    LikeBurstIconButton(
+                        isLiked = isLiked,
+                        onToggle = onToggleLike,
+                        iconSize = 21.dp,
+                        activeColor = accent,
+                        inactiveColor = SpotifyTextPrimary
+                    )
+                }
+
+                if (settings.miniPlayerShowSkipButtons) {
+                    IconButton(
+                        onClick = { haptics.tap(); onSkipPrevious() },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", tint = SpotifyTextPrimary, modifier = Modifier.size(22.dp))
+                    }
+                }
 
                 IconButton(
                     onClick = {
                         haptics.tap()
                         onTogglePlayPause()
                     },
-                    modifier = Modifier.size(42.dp)
+                    modifier = Modifier.size(if (isCompact) 36.dp else 42.dp)
                 ) {
                     if (state.isBuffering && !state.isPlaying) {
                         CircularProgressIndicator(
@@ -341,22 +381,37 @@ fun SpotifyMiniPlayer(
                         PlayPauseMorphIcon(
                             isPlaying = state.isPlaying,
                             tint = SpotifyTextPrimary,
-                            size = 28.dp
+                            size = if (isCompact) 24.dp else 28.dp
                         )
+                    }
+                }
+
+                if (settings.miniPlayerShowSkipButtons) {
+                    IconButton(
+                        onClick = { haptics.tap(); onSkipNext() },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = SpotifyTextPrimary, modifier = Modifier.size(22.dp))
                     }
                 }
             }
 
             // Isolated draw-phase progress filament (0 parent recompositions during playback!)
-            MiniPlayerProgressFilament(
-                fallbackPosMs = state.positionMs,
-                fallbackDurMs = state.durationMs,
-                accentColor = accent,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, bottom = 5.dp)
-                    .height(2.6.dp)
-            )
+            if (settings.miniPlayerProgressPos == MiniPlayerProgressPos.BOTTOM) {
+                MiniPlayerProgressFilament(
+                    fallbackPosMs = state.positionMs,
+                    fallbackDurMs = state.durationMs,
+                    accentColor = accent,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            start = if (isDocked) 0.dp else 12.dp,
+                            end = if (isDocked) 0.dp else 12.dp,
+                            bottom = if (isDocked) 0.dp else 5.dp
+                        )
+                        .height(2.6.dp)
+                )
+            }
         }
     }
 }

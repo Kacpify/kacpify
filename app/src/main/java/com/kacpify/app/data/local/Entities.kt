@@ -143,6 +143,16 @@ data class PendingSpotifyLikeEntity(
     val retryCount: Int = 0
 )
 
+@Entity(tableName = "pending_spotify_mutations")
+data class PendingSpotifyMutationEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val actionType: String, // CREATE_PLAYLIST, RENAME_PLAYLIST, ADD_TRACK, REMOVE_TRACK, MOVE_TRACK, FOLLOW_ENTITY, UNFOLLOW_ENTITY, DELETE_PLAYLIST
+    val targetId: String,
+    val payloadJson: String,
+    val createdAt: Long = System.currentTimeMillis(),
+    val retryCount: Int = 0
+)
+
 data class PlaylistSummary(
     val id: Long,
     val name: String,

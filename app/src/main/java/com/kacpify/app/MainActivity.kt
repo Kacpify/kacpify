@@ -14,6 +14,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.kacpify.app.data.local.KacpifySettings
@@ -45,7 +46,11 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val settings by app.container.settingsStore.settingsFlow.collectAsState(initial = KacpifySettings())
-            KacpifyTheme(settings = settings) {
+            val playback by app.container.playerController.uiState.collectAsState()
+            val dynamicOverride = if (settings.dynamicAlbumAccent && playback.currentTrack != null) {
+                Color(playback.vibrantAccentColor)
+            } else null
+            KacpifyTheme(settings = settings, dynamicAlbumAccentOverride = dynamicOverride) {
                 KacpifyApp(
                     container = app.container,
                     deepLinkVideoId = deepLinkVideoId,

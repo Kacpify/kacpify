@@ -49,6 +49,7 @@ fun AppUpdateDialog(
     onStartDownload: () -> Unit,
     onInstallReadyApk: () -> Unit,
     onOpenInstallPermission: () -> Unit,
+    onUninstallOldVersion: () -> Unit = {},
     onSkipVersion: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -150,6 +151,39 @@ fun AppUpdateDialog(
                 }
 
                 is UpdateDownloadState.ReadyToInstall -> {
+                    if (!downloadState.signatureCompatible) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(SpotifyError.copy(alpha = 0.14f))
+                                .padding(12.dp)
+                        ) {
+                            Text(
+                                text = "One-time signing upgrade for Kacpify 2.0: uninstall the older debug-signed build once, then install v${release.versionName}. Every update after this installs in-place automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                lineHeight = 18.sp,
+                                color = Color.White.copy(alpha = 0.90f)
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(SpotifyError)
+                                .spotifyBounceClick(scaleDown = 0.97f, onClick = onUninstallOldVersion)
+                                .padding(vertical = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Uninstall Old Build",
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                    }
                     if (needsInstallPermission) {
                         Text(
                             text = "Allow \"Install unknown apps\" for Kacpify once, then return here to finish installing.",

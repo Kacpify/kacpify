@@ -50,7 +50,9 @@ object SpotifyPathfinderParser {
                 ?: root.obj("data")?.obj("currentUser")
                 ?: return null
 
-            val username = profile.str("username").orEmpty()
+            val username = profile.str("username")?.takeIf { it.isNotBlank() }
+                ?: profile.str("uri")?.substringAfter("spotify:user:", "")?.takeIf { it.isNotBlank() }
+                ?: ""
             val name = profile.str("name")?.takeIf { it.isNotBlank() }
                 ?: username.ifBlank { return null }
             val avatar = profile.obj("avatar")?.arr("sources")?.bestSourceUrl()
@@ -220,7 +222,10 @@ object SpotifyPathfinderParser {
                 ?.replace(Regex("<[^>]*>"), "")
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
-            val owner = pl.obj("ownerV2")?.obj("data")?.str("name") ?: "Spotify"
+            val ownerObj = pl.obj("ownerV2")?.obj("data")
+            val owner = ownerObj?.str("name") ?: "Spotify"
+            val ownerUsername = ownerObj?.str("username")?.takeIf { it.isNotBlank() }
+                ?: ownerObj?.str("uri")?.substringAfter("spotify:user:", "")?.takeIf { it.isNotBlank() }
             val cover = pl.obj("images")?.arr("items")?.firstObj()?.arr("sources")?.bestSourceUrl()
                 ?: pl.obj("coverArt")?.arr("sources")?.bestSourceUrl()
                 ?: ""
@@ -230,16 +235,19 @@ object SpotifyPathfinderParser {
             val contentItems = content?.arr("items") ?: JsonArray()
 
             val tracks = ArrayList<Track>(contentItems.size())
+            val trackUids = LinkedHashMap<String, String>()
             val seen = HashSet<String>()
 
             for (el in contentItems) {
                 val row = el.asObjOrNull() ?: continue
+                val rowUid = row.str("uid")?.takeIf { it.isNotBlank() }
                 val itemV2 = row.obj("itemV2") ?: row.obj("item") ?: continue
                 val data = itemV2.obj("data") ?: itemV2
                 val uri = data.str("uri") ?: itemV2.str("_uri") ?: itemV2.str("uri") ?: ""
                 val parsedTrack = parsePathfinderTrackNode(uri, data)
                 if (parsedTrack != null && seen.add(parsedTrack.id)) {
                     tracks.add(parsedTrack)
+                    if (rowUid != null) trackUids[parsedTrack.id] = rowUid
                 }
             }
 
@@ -258,8 +266,10 @@ object SpotifyPathfinderParser {
                 subtitle = "Playlist • $owner • $displayCount songs",
                 description = desc,
                 artistName = owner,
+                ownerUsername = ownerUsername,
                 thumbnailUrl = cover,
                 isAlbum = false,
+                trackUids = trackUids,
                 tracks = tracks
             )
         }.getOrNull()

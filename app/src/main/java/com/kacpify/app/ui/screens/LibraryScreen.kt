@@ -393,7 +393,7 @@ fun LibraryScreen(
                             LibraryDisplayItem(
                                 key = "local_pl_${pl.id}",
                                 title = pl.name,
-                                subtitle = "Playlist • ${pl.trackCount} songs",
+                                subtitle = "Local (v1) • ${pl.trackCount} songs • Tap to move to Spotify",
                                 mosaicUrls = pl.coverUrls,
                                 onClick = { onOpenLocalPlaylist(pl.id) }
                             )
@@ -485,14 +485,13 @@ fun LibraryScreen(
             onCreate = { name ->
                 showCreateDialog = false
                 scope.launch {
+                    onShowToast("Creating \"$name\" on Spotify...")
                     val spPlId = repository.createSpotifyPlaylist(name)
                     if (spPlId != null) {
-                        onShowToast("Created \"$name\" on Kacpify & Spotify")
+                        onShowToast("Created \"$name\" on Spotify")
                         onOpenRemoteCollection(spPlId)
                     } else {
-                        val newId = repository.createPlaylist(name)
-                        onShowToast("Created local playlist \"$name\"")
-                        onOpenLocalPlaylist(newId)
+                        onShowToast("Queued \"$name\" — will create on Spotify as soon as connection is ready")
                     }
                 }
             }

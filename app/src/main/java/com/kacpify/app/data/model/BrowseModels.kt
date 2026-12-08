@@ -99,6 +99,8 @@ data class CollectionDetail(
     val isAlbum: Boolean = false,
     val isLocalPlaylist: Boolean = false,
     val localPlaylistId: Long? = null,
+    val ownerUsername: String? = null,
+    val trackUids: Map<String, String> = emptyMap(),
     val tracks: List<Track> = emptyList()
 ) {
     val highResThumbnailUrl: String

@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -14,8 +16,8 @@ android {
         targetSdk = 36
         val envVerCode = System.getenv("KACPIFY_VERSION_CODE")?.toIntOrNull()
         val envVerName = System.getenv("KACPIFY_VERSION_NAME")?.trim()?.removePrefix("v")?.takeIf { it.isNotBlank() }
-        versionCode = envVerCode ?: 2
-        versionName = envVerName ?: "1.1.0"
+        versionCode = envVerCode ?: 2000
+        versionName = envVerName ?: "2.0.0"
 
         buildConfigField("String", "GITHUB_OWNER", "\"Kacpify\"")
         buildConfigField("String", "GITHUB_REPO", "\"kacpify\"")
@@ -28,15 +30,31 @@ android {
 
     signingConfigs {
         create("release") {
-            val ksPath = System.getenv("KACPIFY_KEYSTORE_PATH")
-            val ksPass = System.getenv("KACPIFY_KEYSTORE_PASSWORD")
-            val kAlias = System.getenv("KACPIFY_KEY_ALIAS")
-            val kPass = System.getenv("KACPIFY_KEY_PASSWORD")
-            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
-                storeFile = file(ksPath)
+            val localKeyEnv = File("${System.getProperty("user.home")}/.kacpify-keys/signing.env")
+            val localProps = if (localKeyEnv.exists()) {
+                localKeyEnv.readLines(Charsets.UTF_8)
+                    .mapNotNull { rawLine ->
+                        val line = rawLine.trimStart('\uFEFF').trim()
+                        if (line.isBlank() || line.startsWith("#")) return@mapNotNull null
+                        val idx = line.indexOf('=')
+                        if (idx > 0) {
+                            val k = line.substring(0, idx).trim()
+                            val v = line.substring(idx + 1).trim().trim('"', '\'')
+                            k to v
+                        } else null
+                    }
+                    .toMap()
+            } else emptyMap()
+            val ksPath = System.getenv("KACPIFY_KEYSTORE_PATH")?.takeIf { it.isNotBlank() } ?: localProps["KACPIFY_KEYSTORE_PATH"]
+            val ksPass = System.getenv("KACPIFY_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: localProps["KACPIFY_KEYSTORE_PASSWORD"]
+            val kAlias = System.getenv("KACPIFY_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: localProps["KACPIFY_KEY_ALIAS"]
+            val kPass = System.getenv("KACPIFY_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: localProps["KACPIFY_KEY_PASSWORD"]
+            val ksFile = ksPath?.let { File(it) }
+            if (ksFile != null && ksFile.exists() && !ksPass.isNullOrBlank() && !kAlias.isNullOrBlank()) {
+                storeFile = ksFile
                 storePassword = ksPass
                 keyAlias = kAlias
-                keyPassword = kPass
+                keyPassword = kPass ?: ksPass
             }
         }
     }

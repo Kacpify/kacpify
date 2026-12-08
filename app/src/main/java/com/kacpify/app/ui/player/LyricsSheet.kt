@@ -1,5 +1,7 @@
 package com.kacpify.app.ui.player
 
+import android.app.Activity
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -10,8 +12,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
@@ -37,14 +40,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -62,11 +68,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kacpify.app.data.local.LyricsActiveStyle
+import com.kacpify.app.data.local.LyricsAlignment
+import com.kacpify.app.data.local.LyricsWeight
 import com.kacpify.app.data.model.LyricsResult
 import com.kacpify.app.player.PlaybackUiState
 import com.kacpify.app.ui.components.EmptyOrErrorState
@@ -94,6 +105,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LyricsFullScreen(
     state: PlaybackUiState,
@@ -101,9 +113,12 @@ fun LyricsFullScreen(
     isLoading: Boolean,
     onClose: () -> Unit,
     onSeekTo: (Long) -> Unit,
-    onTogglePlayPause: () -> Unit
+    onTogglePlayPause: () -> Unit,
+    onAdjustLyricsOffset: (Long) -> Unit = {},
+    onShareLyricQuote: (String) -> Unit = {}
 ) {
     val track = state.currentTrack ?: return
+    val context = LocalContext.current
     val glassOn = LocalGlassEnabled.current
     val settings = LocalKacpifySettings.current
     val animationsOn = LocalAnimationsEnabled.current
@@ -114,28 +129,59 @@ fun LyricsFullScreen(
     val density = LocalDensity.current
     val listState = rememberLazyListState()
 
+    // Keep Screen Awake while viewing Lyrics (if enabled)
+    DisposableEffect(settings.keepScreenAwakeOnLyrics) {
+        val window = (context as? Activity)?.window
+        if (settings.keepScreenAwakeOnLyrics) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            if (settings.keepScreenAwakeOnLyrics && !settings.keepScreenAwakeOnPlayer) {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
+
+    val lyricsOffsetMs = settings.lyricsOffsetMs
+    val lyricsTextAlign = when (settings.lyricsAlignment) {
+        LyricsAlignment.LEFT -> TextAlign.Start
+        LyricsAlignment.CENTER -> TextAlign.Center
+        LyricsAlignment.RIGHT -> TextAlign.End
+    }
+    val lyricsTransformOriginX = when (settings.lyricsAlignment) {
+        LyricsAlignment.LEFT -> 0f
+        LyricsAlignment.CENTER -> 0.5f
+        LyricsAlignment.RIGHT -> 1f
+    }
+    val lyricsFontWeight = when (settings.lyricsFontWeight) {
+        LyricsWeight.MEDIUM -> FontWeight.Medium
+        LyricsWeight.BOLD -> FontWeight.Bold
+        LyricsWeight.BLACK -> FontWeight.Black
+    }
+
     val progressFlow = LocalPlaybackProgress.current
 
     // Isolate recompositions strictly to active line index changes (zero 4Hz list recompositions!)
     val activeIdx by produceState(
         initialValue = if (lyrics.hasSynced) {
-            val initPos = progressFlow?.value?.positionMs ?: state.positionMs
+            val initPos = (progressFlow?.value?.positionMs ?: state.positionMs) + lyricsOffsetMs
             lyrics.syncedLines.indexOfLast { it.timeMs <= initPos + 120L }.coerceAtLeast(0)
         } else -1,
         key1 = lyrics.syncedLines,
-        key2 = progressFlow
+        key2 = progressFlow,
+        key3 = lyricsOffsetMs
     ) {
         if (!lyrics.hasSynced) {
             value = -1
             return@produceState
         }
         if (progressFlow == null) {
-            value = lyrics.syncedLines.indexOfLast { it.timeMs <= state.positionMs + 120L }.coerceAtLeast(0)
+            value = lyrics.syncedLines.indexOfLast { it.timeMs <= state.positionMs + lyricsOffsetMs + 120L }.coerceAtLeast(0)
             return@produceState
         }
         progressFlow
             .map { prog ->
-                lyrics.syncedLines.indexOfLast { it.timeMs <= prog.positionMs + 120L }.coerceAtLeast(0)
+                lyrics.syncedLines.indexOfLast { it.timeMs <= prog.positionMs + lyricsOffsetMs + 120L }.coerceAtLeast(0)
             }
             .distinctUntilChanged()
             .collect { value = it }
@@ -273,37 +319,50 @@ fun LyricsFullScreen(
                             label = "lyScale"
                         )
 
+                        val activeColor = when (settings.lyricsActiveStyle) {
+                            LyricsActiveStyle.ACCENT_TINT -> if (isActive) accent else Color.White.copy(alpha = animAlpha)
+                            LyricsActiveStyle.HIGH_CONTRAST -> if (isActive) Color.White else Color.White.copy(alpha = (animAlpha * 0.65f))
+                            LyricsActiveStyle.CRISP_WHITE -> Color.White.copy(alpha = animAlpha)
+                        }
+
                         Text(
                             text = line.text,
-                            fontSize = 24.sp,
-                            lineHeight = 33.sp,
-                            fontWeight = FontWeight.Black,
-                            color = Color.White.copy(alpha = animAlpha),
+                            fontSize = settings.lyricsFontSize.sp.sp,
+                            lineHeight = settings.lyricsFontSize.lineHeightSp.sp,
+                            fontWeight = lyricsFontWeight,
+                            textAlign = lyricsTextAlign,
+                            color = activeColor,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .graphicsLayer {
                                     scaleX = animScale
                                     scaleY = animScale
-                                    transformOrigin = TransformOrigin(0f, 0.5f)
+                                    transformOrigin = TransformOrigin(lyricsTransformOriginX, 0.5f)
                                 }
-                                .clickable {
-                                    resumeAutoScrollJob?.cancel()
-                                    manualBrowse = false
-                                    haptics.tap()
-                                    onSeekTo(line.timeMs)
-                                    scope.launch {
-                                        listState.focusLyricLine(
-                                            targetIndex = idx,
-                                            smooth = animationsOn && perfTier != PerformanceTier.LITE
-                                        )
+                                .combinedClickable(
+                                    onClick = {
+                                        resumeAutoScrollJob?.cancel()
+                                        manualBrowse = false
+                                        haptics.tap()
+                                        onSeekTo((line.timeMs - lyricsOffsetMs).coerceAtLeast(0L))
+                                        scope.launch {
+                                            listState.focusLyricLine(
+                                                targetIndex = idx,
+                                                smooth = animationsOn && perfTier != PerformanceTier.LITE
+                                            )
+                                        }
+                                    },
+                                    onLongClick = {
+                                        haptics.confirm()
+                                        onShareLyricQuote("\"${line.text}\"\n— ${track.title} by ${track.artist}")
                                     }
-                                }
+                                )
                         )
                     }
                     item(key = "lyrics_footer") {
                         Spacer(Modifier.height(24.dp))
                         Text(
-                            text = "Synced lyrics via ${lyrics.source} • Tap any line to jump",
+                            text = "Synced lyrics via ${lyrics.source} • Tap to jump • Hold to share quote",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White.copy(alpha = 0.46f)
                         )
@@ -461,30 +520,78 @@ fun LyricsFullScreen(
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .size(62.dp)
-                    .then(
-                        if (glassOn) {
-                            Modifier
-                                .clip(CircleShape)
-                                .background(Color(0xB80A0B0F))
-                                .appleGlassSurface(cornerRadius = 31.dp, fillAlpha = 0.14f, borderAlpha = 0.28f)
-                        } else {
-                            Modifier.clip(CircleShape).background(Color.White)
-                        }
-                    )
-                    .spotifyBounceClick(scaleDown = 0.88f) {
-                        haptics.pop()
-                        onTogglePlayPause()
-                    },
-                contentAlignment = Alignment.Center
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                PlayPauseMorphIcon(
-                    isPlaying = state.isPlaying,
-                    tint = if (glassOn) Color.White else SpotifyPureBlack,
-                    size = 32.dp
-                )
+                if (lyrics.hasSynced) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0xC2090A0E))
+                            .appleGlassSurface(cornerRadius = 20.dp, fillAlpha = 0.08f, borderAlpha = 0.20f, enabled = glassOn)
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .spotifyBounceClick(scaleDown = 0.88f) {
+                                    haptics.tick()
+                                    onAdjustLyricsOffset((lyricsOffsetMs - 100L).coerceAtLeast(-2000L))
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.Remove, contentDescription = "Earlier", tint = Color.White, modifier = Modifier.size(16.dp))
+                        }
+                        Text(
+                            text = "%+.1fs".format(lyricsOffsetMs / 1000f),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (lyricsOffsetMs != 0L) accent else Color.White.copy(alpha = 0.82f),
+                            modifier = Modifier.padding(horizontal = 6.dp)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .spotifyBounceClick(scaleDown = 0.88f) {
+                                    haptics.tick()
+                                    onAdjustLyricsOffset((lyricsOffsetMs + 100L).coerceAtMost(2000L))
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Later", tint = Color.White, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(62.dp)
+                        .then(
+                            if (glassOn) {
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(Color(0xB80A0B0F))
+                                    .appleGlassSurface(cornerRadius = 31.dp, fillAlpha = 0.14f, borderAlpha = 0.28f)
+                            } else {
+                                Modifier.clip(CircleShape).background(Color.White)
+                            }
+                        )
+                        .spotifyBounceClick(scaleDown = 0.88f) {
+                            haptics.pop()
+                            onTogglePlayPause()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    PlayPauseMorphIcon(
+                        isPlaying = state.isPlaying,
+                        tint = if (glassOn) Color.White else SpotifyPureBlack,
+                        size = 32.dp
+                    )
+                }
             }
         }
     }

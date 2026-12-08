@@ -435,17 +435,56 @@ class MusicRepository(
     suspend fun createSpotifyPlaylist(
         name: String,
         description: String = "",
-        initialTracks: List<Track> = emptyList()
-    ): String? = spotifySyncEngine.createSpotifyPlaylist(name, description, initialTracks)
+        initialTracks: List<Track> = emptyList(),
+        queueIfOffline: Boolean = true
+    ): String? = spotifySyncEngine.createSpotifyPlaylist(name, description, initialTracks, queueIfOffline)
 
     suspend fun addTrackToSpotifyPlaylist(spotifyPlaylistId: String, track: Track): Boolean =
         spotifySyncEngine.addTrackToSpotifyPlaylist(spotifyPlaylistId, track)
 
-    suspend fun removeTrackFromSpotifyPlaylist(spotifyPlaylistId: String, track: Track): Boolean =
-        spotifySyncEngine.removeTrackFromSpotifyPlaylist(spotifyPlaylistId, track)
+    suspend fun removeTrackFromSpotifyPlaylist(
+        spotifyPlaylistId: String,
+        track: Track,
+        itemUid: String? = null
+    ): Boolean = spotifySyncEngine.removeTrackFromSpotifyPlaylist(spotifyPlaylistId, track, itemUid)
 
     suspend fun renameSpotifyPlaylist(spotifyPlaylistId: String, name: String, description: String? = null): Boolean =
         spotifySyncEngine.renameSpotifyPlaylist(spotifyPlaylistId, name, description)
+
+    suspend fun reorderSpotifyPlaylistTrack(
+        spotifyPlaylistId: String,
+        itemUid: String,
+        beforeUid: String? = null,
+        afterUid: String? = null
+    ): Boolean = spotifySyncEngine.reorderSpotifyPlaylistTrack(spotifyPlaylistId, itemUid, beforeUid, afterUid)
+
+    suspend fun deleteOrUnfollowSpotifyPlaylist(spotifyPlaylistId: String): Boolean =
+        spotifySyncEngine.deleteOrUnfollowSpotifyPlaylist(spotifyPlaylistId)
+
+    suspend fun removeDuplicateTracksFromSpotifyPlaylist(spotifyPlaylistId: String): Int =
+        spotifySyncEngine.removeDuplicateTracksFromSpotifyPlaylist(spotifyPlaylistId)
+
+    suspend fun duplicateCollectionToSpotify(title: String, tracks: List<Track>): String? =
+        spotifySyncEngine.createSpotifyPlaylist(
+            name = "$title (Copy)",
+            description = "Copied via Kacpify 2.0",
+            initialTracks = tracks
+        )
+
+    suspend fun migrateLegacyLocalPlaylistToSpotify(localPlaylistId: Long): String? =
+        spotifySyncEngine.migrateLegacyLocalPlaylistToSpotify(localPlaylistId)
+
+    suspend fun migrateAllLegacyLocalPlaylistsToSpotify(): Int =
+        spotifySyncEngine.migrateAllLegacyLocalPlaylistsToSpotify()
+
+    suspend fun flushAllPendingSpotifySync(): Int =
+        spotifySyncEngine.flushPendingLikes() + spotifySyncEngine.flushPendingMutations()
+
+    fun observePendingSpotifyMutationCount(): Flow<Int> =
+        dao.observePendingMutationCount()
+
+    val activeSpclientHost: String
+        get() = spotifySyncEngine.activeSpclientHost
 
     suspend fun fetchRealSpotifyWrapped(timeRange: SpotifyTimeRange = SpotifyTimeRange.LONG_TERM): RealSpotifyWrappedBundle =
         spotifySyncEngine.fetchRealSpotifyWrapped(timeRange)
@@ -487,6 +526,9 @@ class MusicRepository(
     suspend fun upsertTracks(tracks: List<Track>) {
         tracks.forEach { dao.upsertTrackMetadata(it.toEntity()) }
     }
+
+    suspend fun getTracksByIds(ids: List<String>): List<Track> =
+        ids.mapNotNull { id -> dao.getTrackById(id)?.toTrack() }
 
     suspend fun toggleLikeWithSync(track: Track): ToggleLikeOutcome =
         spotifySyncEngine.toggleLikeAndSync(track)

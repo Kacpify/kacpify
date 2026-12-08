@@ -1,5 +1,7 @@
 package com.kacpify.app.ui.player
 
+import android.app.Activity
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -62,6 +64,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -93,6 +96,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -102,6 +106,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.Player
+import com.kacpify.app.data.local.DoubleTapArtAction
+import com.kacpify.app.data.local.NowPlayingBackdrop
+import com.kacpify.app.data.local.NowPlayingLayout
+import com.kacpify.app.data.local.SeekbarStyle
 import com.kacpify.app.data.model.LyricsResult
 import com.kacpify.app.data.model.Track
 import com.kacpify.app.data.model.formatDurationMs
@@ -161,14 +169,19 @@ fun NowPlayingScreen(
     onToggleDownload: () -> Unit,
     onOpenQueue: () -> Unit,
     onOpenLyrics: () -> Unit,
+    onOpenEqualizer: () -> Unit = {},
+    onToggleABLoop: () -> Unit = {},
+    onSeekByStep: (Boolean) -> Unit = {},
     onShare: () -> Unit,
     onOpenTrackMenu: (Track) -> Unit,
     onArtistClick: (String) -> Unit,
     onSetSleepTimer: (Int) -> Unit,
+    onSetSleepEndOfTrack: () -> Unit = {},
     onSetPlaybackSpeed: (Float) -> Unit,
     onRetry: () -> Unit
 ) {
     val track = state.currentTrack ?: return
+    val context = LocalContext.current
     val accent = LocalKacpifyAccent.current
     val bgBase = LocalKacpifyBackground.current
     val settings = LocalKacpifySettings.current
@@ -176,11 +189,24 @@ fun NowPlayingScreen(
     val animationsOn = LocalAnimationsEnabled.current
     val motion = LocalMotionIntensity.current
     val perfTier = LocalPerformanceTier.current
-    val playerCorner = LocalArtworkCornerStyle.current.playerDp.coerceAtLeast(12)
+    val rawPlayerCorner = LocalArtworkCornerStyle.current.playerDp
     val haptics = rememberKacpifyHaptics()
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val scrollState = rememberScrollState()
+
+    // Keep screen awake on Now Playing if configured
+    DisposableEffect(settings.keepScreenAwakeOnPlayer) {
+        val window = (context as? Activity)?.window
+        if (settings.keepScreenAwakeOnPlayer) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            if (settings.keepScreenAwakeOnPlayer) {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
 
     var showSleepDialog by remember { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
@@ -220,14 +246,14 @@ fun NowPlayingScreen(
         label = "npPopColor"
     )
 
-    // Authentic Apple Music Play/Pause album cover breathing scale
+    // Authentic Apple Music Play/Pause album cover breathing scale (customizable)
     val artworkBreathScale by animateFloatAsState(
-        targetValue = if (state.isPlaying || !animationsOn) 1.0f else 0.87f,
+        targetValue = if (!settings.artworkBreathingEnabled || state.isPlaying || !animationsOn) 1.0f else 0.87f,
         animationSpec = spring(dampingRatio = 0.64f, stiffness = Spring.StiffnessMediumLow),
         label = "npArtBreath"
     )
     val artworkShadowDp by animateDpAsState(
-        targetValue = if (state.isPlaying) 28.dp else 10.dp,
+        targetValue = if (!settings.artworkShadowEnabled) 0.dp else if (state.isPlaying) 28.dp else 10.dp,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessLow),
         label = "npArtShadow"
     )
@@ -246,30 +272,61 @@ fun NowPlayingScreen(
                 clip = dragFrac > 0.005f
             }
     ) {
-        // Authentic Apple Music real blurred album art backdrop (<0.3ms/frame!)
-        if (glassOn) {
-            AlbumArtBlurBackdrop(
-                artworkUrl = track.cardThumbnailUrl.ifBlank { track.thumbnailUrl },
-                primaryColor = topColor,
-                secondaryColor = midColor,
-                accentColor = popColor,
-                isPlaying = state.isPlaying,
-                pureBlack = settings.usePureBlackBackground
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colorStops = arrayOf(
-                                0.0f to topColor,
-                                0.60f to midColor,
-                                1.0f to bgBase
+        // Customizable Now Playing Backdrop (4 real styles!)
+        when (settings.nowPlayingBackdrop) {
+            NowPlayingBackdrop.BLURRED_ART -> {
+                if (glassOn) {
+                    AlbumArtBlurBackdrop(
+                        artworkUrl = track.cardThumbnailUrl.ifBlank { track.thumbnailUrl },
+                        primaryColor = topColor,
+                        secondaryColor = midColor,
+                        accentColor = popColor,
+                        isPlaying = state.isPlaying,
+                        pureBlack = settings.usePureBlackBackground
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Brush.verticalGradient(listOf(topColor, midColor, bgBase)))
+                    )
+                }
+            }
+            NowPlayingBackdrop.SMOOTH_GRADIENT -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.0f to topColor.copy(alpha = 0.85f),
+                                    0.55f to midColor.copy(alpha = 0.72f),
+                                    1.0f to bgBase
+                                )
                             )
                         )
-                    )
-            )
+                )
+            }
+            NowPlayingBackdrop.SOLID_DARK -> {
+                Box(modifier = Modifier.fillMaxSize().background(bgBase))
+            }
+            NowPlayingBackdrop.SUBTLE_MESH -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(topColor.copy(alpha = 0.42f), bgBase),
+                                radius = 980f
+                            )
+                        )
+                )
+            }
+        }
+
+        val horizontalPadDp = when (settings.nowPlayingLayout) {
+            NowPlayingLayout.FULL_BLEED -> 14.dp
+            else -> 24.dp
         }
 
         CompositionLocalProvider(
@@ -282,7 +339,7 @@ fun NowPlayingScreen(
                     .statusBarsPadding()
                     .navigationBarsPadding()
                     .verticalScroll(scrollState)
-                    .padding(horizontal = 24.dp),
+                    .padding(horizontal = horizontalPadDp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 // Interactive Swipe-Down Handle + Spacious Clean Top Chrome
@@ -385,11 +442,15 @@ fun NowPlayingScreen(
 
                 Spacer(Modifier.height(10.dp))
 
-                // 3D Perspective Swipe-to-Skip Album Artwork with Apple Music Breathing
+                // 3D Perspective Swipe-to-Skip Album Artwork with Layout & Double-Tap Support
+                val artContainerModifier = when (settings.nowPlayingLayout) {
+                    NowPlayingLayout.COMPACT_MINIMAL -> Modifier.size(228.dp)
+                    NowPlayingLayout.VINYL_SPIN -> Modifier.fillMaxWidth(0.86f).aspectRatio(1f)
+                    NowPlayingLayout.FULL_BLEED -> Modifier.fillMaxWidth().aspectRatio(1f)
+                    NowPlayingLayout.CLASSIC -> Modifier.fillMaxWidth().aspectRatio(1f)
+                }
                 Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1f),
+                    modifier = artContainerModifier,
                     contentAlignment = Alignment.Center
                 ) {
                     val dragXVal = artDragX.value
@@ -483,28 +544,60 @@ fun NowPlayingScreen(
                                         scope.launch { artDragX.animateTo(0f, spring(dampingRatio = 0.68f)) }
                                     }
                                 )
+                            }
+                            .pointerInput(track.id, settings.doubleTapArtAction) {
+                                detectTapGestures(
+                                    onDoubleTap = { offset ->
+                                        when (settings.doubleTapArtAction) {
+                                            DoubleTapArtAction.LIKE -> {
+                                                haptics.confirm()
+                                                onToggleLike()
+                                            }
+                                            DoubleTapArtAction.SEEK_STEP -> {
+                                                haptics.tap()
+                                                onSeekByStep(offset.x >= size.width / 2f)
+                                            }
+                                            DoubleTapArtAction.PLAY_PAUSE -> {
+                                                haptics.pop()
+                                                onTogglePlayPause()
+                                            }
+                                            DoubleTapArtAction.OFF -> Unit
+                                        }
+                                    }
+                                )
                             },
                         label = "npArtTransition"
                     ) { activeArtTrack ->
-                        val artShape = RoundedCornerShape(playerCorner.dp)
-                        KacpifyArtwork(
-                            url = activeArtTrack.highResThumbnailUrl,
-                            fallbackUrl = activeArtTrack.thumbnailUrl,
-                            contentDescription = activeArtTrack.title,
-                            shape = artShape,
-                            decodeSizePx = 640,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .then(
-                                    if (perfTier == PerformanceTier.LITE) Modifier
-                                    else Modifier.shadow(
-                                        elevation = artworkShadowDp,
-                                        shape = artShape,
-                                        ambientColor = Color.Black,
-                                        spotColor = popColor
+                        val isCircularArt = settings.nowPlayingLayout == NowPlayingLayout.VINYL_SPIN || rawPlayerCorner >= 500
+                        val artShape = if (isCircularArt) CircleShape else RoundedCornerShape(rawPlayerCorner.coerceAtLeast(2).dp)
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            KacpifyArtwork(
+                                url = activeArtTrack.highResThumbnailUrl,
+                                fallbackUrl = activeArtTrack.thumbnailUrl,
+                                contentDescription = activeArtTrack.title,
+                                shape = artShape,
+                                decodeSizePx = 640,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .then(
+                                        if (perfTier == PerformanceTier.LITE || !settings.artworkShadowEnabled) Modifier
+                                        else Modifier.shadow(
+                                            elevation = artworkShadowDp,
+                                            shape = artShape,
+                                            ambientColor = Color.Black,
+                                            spotColor = popColor
+                                        )
                                     )
+                            )
+                            if (settings.nowPlayingLayout == NowPlayingLayout.VINYL_SPIN) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.85f))
                                 )
-                        )
+                            }
+                        }
                     }
                 }
 
@@ -577,12 +670,18 @@ fun NowPlayingScreen(
 
                 Spacer(Modifier.height(14.dp))
 
-                // Apple Music Elastic Scrubber + Centered Lossless-Style Codec Badge (Tap for Speed!)
+                // Elastic Scrubber + Audio Quality / Speed / Pitch Badge
                 NowPlayingScrubSection(
                     fallbackPosMs = state.positionMs,
                     fallbackDurMs = state.durationMs,
                     codecBadge = if (showCodecBadge) state.streamQualityBadge.ifBlank { "Studio Audio" } else null,
                     playbackSpeed = state.playbackSpeed,
+                    playbackPitch = state.playbackPitch,
+                    seekbarStyle = settings.seekbarStyle,
+                    showRemainingTime = settings.showRemainingTime,
+                    loopStartMs = state.loopStartMs,
+                    loopEndMs = state.loopEndMs,
+                    accent = accent,
                     onBadgeClick = { showSpeedDialog = true },
                     onSeekTo = onSeekTo
                 )
@@ -774,12 +873,23 @@ fun NowPlayingScreen(
                     }
 
                     AppleGlassCircleIcon(
+                        icon = Icons.Rounded.Tune,
+                        contentDescription = "Audio & Equalizer Studio",
+                        size = 44.dp,
+                        iconSize = 20.dp,
+                        tint = if (settings.eqEnabled || settings.bassBoostStrength > 0 || settings.loudnessEnhancerMb > 0) accent else Color.White.copy(alpha = 0.88f),
+                        activeTint = if (settings.eqEnabled || settings.bassBoostStrength > 0) accent.copy(alpha = 0.16f) else Color.Transparent,
+                        glassOn = glassOn,
+                        onClick = onOpenEqualizer
+                    )
+
+                    AppleGlassCircleIcon(
                         icon = Icons.Rounded.Bedtime,
                         contentDescription = "Sleep Timer",
                         size = 44.dp,
                         iconSize = 20.dp,
-                        tint = if (state.sleepTimerRemainingMs != null) accent else Color.White.copy(alpha = 0.88f),
-                        activeTint = if (state.sleepTimerRemainingMs != null) accent.copy(alpha = 0.16f) else Color.Transparent,
+                        tint = if (state.sleepTimerRemainingMs != null || state.sleepAtEndOfTrack) accent else Color.White.copy(alpha = 0.88f),
+                        activeTint = if (state.sleepTimerRemainingMs != null || state.sleepAtEndOfTrack) accent.copy(alpha = 0.16f) else Color.Transparent,
                         glassOn = glassOn,
                         onClick = { showSleepDialog = true }
                     )
@@ -805,14 +915,52 @@ fun NowPlayingScreen(
                     )
                 }
 
-                if (state.sleepTimerRemainingMs != null) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Sleep timer • ${formatDurationMs(state.sleepTimerRemainingMs)} left",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = accent
-                    )
+                // Compact A-B Loop & Sleep Timer status strip
+                Row(
+                    modifier = Modifier.padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val abLabel = when {
+                        state.loopStartMs != null && state.loopEndMs != null ->
+                            "Loop ${formatDurationMs(state.loopStartMs)}–${formatDurationMs(state.loopEndMs)} (Tap clear)"
+                        state.loopStartMs != null ->
+                            "Loop A: ${formatDurationMs(state.loopStartMs)} (Tap for B)"
+                        else -> "A–B Loop"
+                    }
+                    val abActive = state.loopStartMs != null
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(if (abActive) accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f))
+                            .spotifyBounceClick(scaleDown = 0.94f) {
+                                haptics.tap()
+                                onToggleABLoop()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = abLabel,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (abActive) accent else Color.White.copy(alpha = 0.72f)
+                        )
+                    }
+                    if (state.sleepTimerRemainingMs != null) {
+                        Text(
+                            text = "Sleep • ${formatDurationMs(state.sleepTimerRemainingMs)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = accent
+                        )
+                    } else if (state.sleepAtEndOfTrack) {
+                        Text(
+                            text = "Sleep • End of track",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = accent
+                        )
+                    }
                 }
 
                 // Below-the-fold Frosted Glass Lyrics Card
@@ -878,10 +1026,14 @@ fun NowPlayingScreen(
 
             if (showSleepDialog) {
                 SleepTimerGlassDialog(
-                    hasActiveTimer = state.sleepTimerRemainingMs != null,
+                    hasActiveTimer = state.sleepTimerRemainingMs != null || state.sleepAtEndOfTrack,
                     onDismiss = { showSleepDialog = false },
                     onSelectMinutes = { mins ->
                         onSetSleepTimer(mins)
+                        showSleepDialog = false
+                    },
+                    onSelectEndOfTrack = {
+                        onSetSleepEndOfTrack()
                         showSleepDialog = false
                     }
                 )
@@ -950,6 +1102,12 @@ private fun NowPlayingScrubSection(
     fallbackDurMs: Long,
     codecBadge: String?,
     playbackSpeed: Float,
+    playbackPitch: Float = 1.0f,
+    seekbarStyle: SeekbarStyle = SeekbarStyle.MINIMAL_PILL,
+    showRemainingTime: Boolean = false,
+    loopStartMs: Long? = null,
+    loopEndMs: Long? = null,
+    accent: Color = Color.White,
     onBadgeClick: () -> Unit,
     onSeekTo: (Long) -> Unit
 ) {
@@ -968,8 +1126,14 @@ private fun NowPlayingScrubSection(
     val activeRatio = if (isDragging) dragRatio else (livePosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     val displayPosMs = if (isDragging) (dragRatio * durationMs).toLong() else livePosMs
 
+    val restHeight = when (seekbarStyle) {
+        SeekbarStyle.THICK_BAR -> 9.dp
+        SeekbarStyle.CLASSIC_DOT -> 4.dp
+        SeekbarStyle.SEGMENTED -> 6.dp
+        SeekbarStyle.MINIMAL_PILL -> 4.5.dp
+    }
     val trackHeightDp by animateDpAsState(
-        targetValue = if (isDragging) 10.dp else 4.5.dp,
+        targetValue = if (isDragging) (restHeight + 4.dp) else restHeight,
         animationSpec = spring(dampingRatio = 0.60f, stiffness = Spring.StiffnessMedium),
         label = "scrubTrackH"
     )
@@ -1053,19 +1217,53 @@ private fun NowPlayingScrubSection(
                     val r = CornerRadius(trackH / 2f, trackH / 2f)
                     val activeW = size.width * activeRatio.coerceIn(0f, 1f)
 
-                    drawRoundRect(
-                        color = Color.White.copy(alpha = 0.22f),
-                        topLeft = Offset(0f, centerY - trackH / 2f),
-                        size = Size(size.width, trackH),
-                        cornerRadius = r
-                    )
-                    if (activeW > 1f) {
+                    if (seekbarStyle == SeekbarStyle.SEGMENTED) {
+                        val segments = 28
+                        val gap = 3.dp.toPx()
+                        val segW = (size.width - gap * (segments - 1)) / segments
+                        for (i in 0 until segments) {
+                            val sx = i * (segW + gap)
+                            val filled = (sx + segW * 0.5f) <= activeW
+                            drawRoundRect(
+                                color = if (filled) Color.White.copy(alpha = 0.92f) else Color.White.copy(alpha = 0.20f),
+                                topLeft = Offset(sx, centerY - trackH / 2f),
+                                size = Size(segW.coerceAtLeast(2f), trackH),
+                                cornerRadius = CornerRadius(trackH / 2f, trackH / 2f)
+                            )
+                        }
+                    } else {
                         drawRoundRect(
-                            color = Color.White.copy(alpha = if (isDragging) 1f else 0.90f),
+                            color = Color.White.copy(alpha = 0.22f),
                             topLeft = Offset(0f, centerY - trackH / 2f),
-                            size = Size(activeW, trackH),
+                            size = Size(size.width, trackH),
                             cornerRadius = r
                         )
+                        if (activeW > 1f) {
+                            drawRoundRect(
+                                color = Color.White.copy(alpha = if (isDragging) 1f else 0.90f),
+                                topLeft = Offset(0f, centerY - trackH / 2f),
+                                size = Size(activeW, trackH),
+                                cornerRadius = r
+                            )
+                        }
+                        if (seekbarStyle == SeekbarStyle.CLASSIC_DOT) {
+                            val thumbR = if (isDragging) 8.dp.toPx() else 6.dp.toPx()
+                            drawCircle(
+                                color = Color.White,
+                                radius = thumbR,
+                                center = Offset(activeW.coerceIn(thumbR, size.width - thumbR), centerY)
+                            )
+                        }
+                    }
+
+                    // A-B Loop marker ticks on scrubber
+                    if (loopStartMs != null) {
+                        val ax = (loopStartMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) * size.width
+                        drawCircle(color = accent, radius = 4.dp.toPx(), center = Offset(ax, centerY))
+                    }
+                    if (loopEndMs != null) {
+                        val bx = (loopEndMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) * size.width
+                        drawCircle(color = accent, radius = 4.dp.toPx(), center = Offset(bx, centerY))
                     }
                 }
             }
@@ -1085,12 +1283,16 @@ private fun NowPlayingScrubSection(
                 color = Color.White.copy(alpha = 0.65f)
             )
 
-            // Authentic Apple Music centered Audio Quality / Speed pill right under the scrubber!
+            // Centered Audio Quality / Speed / Pitch pill right under the scrubber
             val badgeText = buildString {
                 if (!codecBadge.isNullOrBlank()) append(codecBadge)
                 if (abs(playbackSpeed - 1.0f) > 0.02f) {
                     if (isNotEmpty()) append(" • ")
-                    append("${playbackSpeed}x")
+                    append("%.2fx".format(playbackSpeed))
+                }
+                if (abs(playbackPitch - 1.0f) > 0.02f) {
+                    if (isNotEmpty()) append(" • ")
+                    append("Pitch %.2f".format(playbackPitch))
                 }
             }
             if (badgeText.isNotBlank()) {
@@ -1113,7 +1315,7 @@ private fun NowPlayingScrubSection(
             }
 
             Text(
-                text = formatRemainingMs(displayPosMs, durationMs),
+                text = if (showRemainingTime) formatRemainingMs(displayPosMs, durationMs) else formatDurationMs(durationMs),
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = Color.White.copy(alpha = 0.65f)
@@ -1147,29 +1349,32 @@ private fun InlineLyricsGlassCard(
     onExpand: () -> Unit
 ) {
     val progressFlow = LocalPlaybackProgress.current
+    val settings = LocalKacpifySettings.current
     val glassOn = LocalGlassEnabled.current
     val perfTier = LocalPerformanceTier.current
     val inlineListState = rememberLazyListState()
+    val offsetMs = settings.lyricsOffsetMs
 
     val activeIdx by produceState(
         initialValue = if (lyrics.hasSynced) {
-            val initPos = progressFlow?.value?.positionMs ?: fallbackPositionMs
+            val initPos = (progressFlow?.value?.positionMs ?: fallbackPositionMs) + offsetMs
             lyrics.syncedLines.indexOfLast { it.timeMs <= initPos + 120L }.coerceAtLeast(0)
         } else -1,
         key1 = lyrics.syncedLines,
-        key2 = progressFlow
+        key2 = progressFlow,
+        key3 = offsetMs
     ) {
         if (!lyrics.hasSynced) {
             value = -1
             return@produceState
         }
         if (progressFlow == null) {
-            value = lyrics.syncedLines.indexOfLast { it.timeMs <= fallbackPositionMs + 120L }.coerceAtLeast(0)
+            value = lyrics.syncedLines.indexOfLast { it.timeMs <= fallbackPositionMs + offsetMs + 120L }.coerceAtLeast(0)
             return@produceState
         }
         progressFlow
             .map { prog ->
-                lyrics.syncedLines.indexOfLast { it.timeMs <= prog.positionMs + 120L }.coerceAtLeast(0)
+                lyrics.syncedLines.indexOfLast { it.timeMs <= prog.positionMs + offsetMs + 120L }.coerceAtLeast(0)
             }
             .distinctUntilChanged()
             .collect { value = it }
@@ -1298,13 +1503,26 @@ private fun InlineLyricsGlassCard(
 private fun SleepTimerGlassDialog(
     hasActiveTimer: Boolean,
     onDismiss: () -> Unit,
-    onSelectMinutes: (Int) -> Unit
+    onSelectMinutes: (Int) -> Unit,
+    onSelectEndOfTrack: () -> Unit = {}
 ) {
+    val accent = LocalKacpifyAccent.current
     val options = listOf(5, 10, 15, 30, 45, 60)
     LiquidGlassDialog(onDismiss = onDismiss) {
         Text("Sleep timer", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = SpotifyTextPrimary)
         Spacer(Modifier.height(12.dp))
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "End of current song",
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Bold,
+                color = accent,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .spotifyBounceClick(scaleDown = 0.97f, onClick = onSelectEndOfTrack)
+                    .padding(vertical = 11.dp, horizontal = 12.dp)
+            )
             options.forEach { mins ->
                 Text(
                     text = "$mins minutes",

@@ -1,6 +1,8 @@
 package com.kacpify.app.player
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
@@ -57,11 +59,21 @@ class KacpifyDataSourceFactory(
         tracks.forEach { liveTrackRegistry[it.id] = it }
     }
 
+    fun isOnWifi(): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return@runCatching true
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return@runCatching false
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }.getOrDefault(true)
+
     val mediaCache: SimpleCache by lazy {
         val cacheDir = File(context.cacheDir, "audio_stream_cache")
+        val limitMb = runBlocking { runCatching { settingsStore.getCurrent().audioCacheLimitMb }.getOrDefault(500) }
+            .coerceIn(100, 2048)
         SimpleCache(
             cacheDir,
-            LeastRecentlyUsedCacheEvictor(256L * 1024L * 1024L),
+            LeastRecentlyUsedCacheEvictor(limitMb.toLong() * 1024L * 1024L),
             StandaloneDatabaseProvider(context)
         )
     }
@@ -104,6 +116,9 @@ class KacpifyDataSourceFactory(
                     // 2. Match Spotify track -> exact YT Music official ATV studio song videoId
                     val stream: AudioStreamInfo = runBlocking {
                         val settings = settingsStore.getCurrent()
+                        if (settings.offlineMode) {
+                            throw IOException("Offline Mode is enabled — download this song to play offline")
+                        }
                         val track = liveTrackRegistry[trackId]
                             ?: dao.getTrackById(trackId)?.toTrack()
                             ?: Track(id = trackId, title = "", artist = "", ytVideoId = trackId)
@@ -113,9 +128,11 @@ class KacpifyDataSourceFactory(
                             strictStudioOnly = settings.strictOfficialSongs
                         )
 
+                        val effectiveQuality = if (isOnWifi()) settings.audioQuality else settings.cellularAudioQuality
+
                         streamResolver.resolveAudioStream(
                             videoId = ytVideoId,
-                            quality = settings.audioQuality,
+                            quality = effectiveQuality,
                             mode = settings.extractorMode
                         )
                     }
@@ -133,6 +150,22 @@ class KacpifyDataSourceFactory(
                 }
             }
         )
+    }
+
+    /**
+     * Pre-resolves the next song's YouTube Music match + audio URL silently in the background
+     * so track skips feel instantaneous.
+     */
+    suspend fun prebufferTrack(track: Track) {
+        runCatching {
+            val settings = settingsStore.getCurrent()
+            if (!settings.prebufferNextTrack || settings.offlineMode) return
+            val localPath = dao.getLocalFilePath(track.id)
+            if (!localPath.isNullOrBlank() && File(localPath).exists()) return
+            val ytVideoId = matcher.resolveYtVideoId(track, strictStudioOnly = settings.strictOfficialSongs)
+            val quality = if (isOnWifi()) settings.audioQuality else settings.cellularAudioQuality
+            streamResolver.resolveAudioStream(ytVideoId, quality, settings.extractorMode)
+        }
     }
 
     fun getCacheSizeBytes(): Long = runCatching { mediaCache.cacheSpace }.getOrDefault(0L)

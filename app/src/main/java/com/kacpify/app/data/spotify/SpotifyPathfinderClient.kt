@@ -28,6 +28,129 @@ enum class SpotifyWriteResult {
 }
 
 /**
+ * Pure, unit-testable Protobuf-JSON payload builders matching Spotify Web Player's exact
+ * `n7.toJSON` / `au.toJSON` serializers (no spurious `"info"` on POST /playlist, no empty arrays).
+ */
+object SpclientPlaylistPayloads {
+
+    fun createPlaylistBody(name: String, description: String = ""): String {
+        val values = JsonObject().apply {
+            addProperty("name", name.trim())
+            if (description.isNotBlank()) addProperty("description", description.trim())
+        }
+        val op = JsonObject().apply {
+            addProperty("kind", "UPDATE_LIST_ATTRIBUTES")
+            add("updateListAttributes", JsonObject().apply {
+                add("newAttributes", JsonObject().apply {
+                    add("values", values)
+                })
+            })
+        }
+        return JsonObject().apply {
+            add("ops", JsonArray().apply { add(op) })
+        }.toString()
+    }
+
+    fun rootlistAddBody(playlistUri: String, timestampMs: Long = System.currentTimeMillis()): String {
+        val op = JsonObject().apply {
+            addProperty("kind", "ADD")
+            add("add", JsonObject().apply {
+                addProperty("addFirst", true)
+                add("items", JsonArray().apply {
+                    add(JsonObject().apply {
+                        addProperty("uri", playlistUri)
+                        add("attributes", JsonObject().apply {
+                            addProperty("timestamp", timestampMs.toString())
+                        })
+                    })
+                })
+            })
+        }
+        return wrapListChanges(op)
+    }
+
+    fun rootlistRemoveBody(playlistUri: String): String {
+        val op = JsonObject().apply {
+            addProperty("kind", "REM")
+            add("rem", JsonObject().apply {
+                addProperty("itemsAsKey", true)
+                add("items", JsonArray().apply {
+                    add(JsonObject().apply { addProperty("uri", playlistUri) })
+                })
+            })
+        }
+        return wrapListChanges(op)
+    }
+
+    fun updateListAttributesBody(name: String, description: String? = null): String {
+        val values = JsonObject().apply {
+            addProperty("name", name.trim())
+            if (!description.isNullOrBlank()) addProperty("description", description.trim())
+        }
+        val newAttrs = JsonObject().apply {
+            add("values", values)
+            if (description != null && description.isBlank()) {
+                add("noValue", JsonArray().apply { add("LIST_DESCRIPTION") })
+            }
+        }
+        val op = JsonObject().apply {
+            addProperty("kind", "UPDATE_LIST_ATTRIBUTES")
+            add("updateListAttributes", JsonObject().apply {
+                add("newAttributes", newAttrs)
+            })
+        }
+        return wrapListChanges(op)
+    }
+
+    fun addTracksBody(trackUris: List<String>, timestampMs: Long = System.currentTimeMillis()): String {
+        val op = JsonObject().apply {
+            addProperty("kind", "ADD")
+            add("add", JsonObject().apply {
+                addProperty("addLast", true)
+                add("items", JsonArray().apply {
+                    trackUris.forEach { u ->
+                        add(JsonObject().apply {
+                            addProperty("uri", u)
+                            add("attributes", JsonObject().apply {
+                                addProperty("timestamp", timestampMs.toString())
+                            })
+                        })
+                    }
+                })
+            })
+        }
+        return wrapListChanges(op)
+    }
+
+    fun removeTracksBody(trackUris: List<String>): String {
+        val op = JsonObject().apply {
+            addProperty("kind", "REM")
+            add("rem", JsonObject().apply {
+                addProperty("itemsAsKey", true)
+                add("items", JsonArray().apply {
+                    trackUris.forEach { u ->
+                        add(JsonObject().apply { addProperty("uri", u) })
+                    }
+                })
+            })
+        }
+        return wrapListChanges(op)
+    }
+
+    private fun wrapListChanges(op: JsonObject): String {
+        val delta = JsonObject().apply {
+            add("ops", JsonArray().apply { add(op) })
+            add("info", JsonObject().apply {
+                add("source", JsonObject().apply { addProperty("client", "WEBPLAYER") })
+            })
+        }
+        return JsonObject().apply {
+            add("deltas", JsonArray().apply { add(delta) })
+        }.toString()
+    }
+}
+
+/**
  * Direct Spotify Web Player GraphQL (Pathfinder v2) client.
  * - Uses verified live open.spotify.com hashes from web-player & xpui-routes-search bundles.
  * - Auto-mints fresh 14-day Spotify `client-token` via https://clienttoken.spotify.com/v1/clienttoken.
@@ -70,6 +193,7 @@ class SpotifyPathfinderClient(
         const val HASH_USER_TOP_CONTENT = "61b7353d3625780022dbc63d459eb64cd609e7e5e2a820f9160d65030efe2e15"
         const val HASH_RECENTS = "94be830be40f0f3759ef83a4ea6e4dd1bef1f6108f7502c11ee1fa7fb1bb1658"
         const val SPCLIENT_PLAYLIST_V2 = "https://spclient.wg.spotify.com/playlist/v2"
+        const val APRESOLVE_SPCLIENT_URL = "https://apresolve.spotify.com/?type=spclient"
 
         private val JSON = "application/json; charset=utf-8".toMediaType()
     }
@@ -82,6 +206,13 @@ class SpotifyPathfinderClient(
 
     @Volatile
     private var lastHashScrapeMs: Long = 0L
+
+    @Volatile
+    var activeSpclientBaseUrl: String = SPCLIENT_PLAYLIST_V2
+        private set
+
+    @Volatile
+    private var lastSpclientResolveMs: Long = 0L
 
     @Volatile
     var lastHttpDiagnostic: String = ""
@@ -476,6 +607,7 @@ class SpotifyPathfinderClient(
         val uri = "spotify:playlist:$spotifyPlaylistId"
         var detail: CollectionDetail? = null
         val tracks = ArrayList<Track>()
+        val trackUids = LinkedHashMap<String, String>()
         var offset = 0
         while (offset < 1000) {
             val vars = JsonObject().apply {
@@ -490,11 +622,58 @@ class SpotifyPathfinderClient(
             if (detail == null) detail = page
             if (page.tracks.isEmpty()) break
             tracks.addAll(page.tracks)
+            page.trackUids.forEach { (k, v) -> trackUids.putIfAbsent(k, v) }
             if (page.tracks.size < 100) break
             offset += 100
         }
-        return detail?.copy(tracks = tracks.distinctBy { it.id })
+        return detail?.copy(
+            tracks = tracks.distinctBy { it.id },
+            trackUids = trackUids
+        )
     }
+
+    /**
+     * Fetches ALL raw playlist rows `(trackUri, uid)` including duplicate tracks for Spotify-native deduplication.
+     */
+    suspend fun fetchAllPlaylistItemEntries(spotifyPlaylistId: String): List<Pair<String, String>> =
+        withContext(Dispatchers.IO) {
+            val uri = "spotify:playlist:$spotifyPlaylistId"
+            val entries = ArrayList<Pair<String, String>>()
+            var offset = 0
+            while (offset < 1000) {
+                val vars = JsonObject().apply {
+                    addProperty("uri", uri)
+                    addProperty("offset", offset)
+                    addProperty("limit", 100)
+                    addProperty("enableWatchFeedEntrypoint", false)
+                }
+                val raw = runCatching { query("fetchPlaylist", HASH_FETCH_PLAYLIST, vars) }.getOrNull() ?: break
+                if (hasFatalReadError(raw)) break
+                val items = runCatching {
+                    JsonParser.parseString(raw).asJsonObject
+                        .getAsJsonObject("data")
+                        ?.getAsJsonObject("playlistV2")
+                        ?.getAsJsonObject("content")
+                        ?.getAsJsonArray("items")
+                }.getOrNull() ?: break
+                if (items.size() == 0) break
+                for (el in items) {
+                    val row = runCatching { el.asJsonObject }.getOrNull() ?: continue
+                    val uid = row.get("uid")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                    val itemV2 = row.getAsJsonObject("itemV2") ?: row.getAsJsonObject("item") ?: continue
+                    val data = itemV2.getAsJsonObject("data") ?: itemV2
+                    val tUri = data.get("uri")?.takeIf { !it.isJsonNull }?.asString
+                        ?: itemV2.get("_uri")?.takeIf { !it.isJsonNull }?.asString
+                        ?: ""
+                    if (tUri.startsWith("spotify:track:")) {
+                        entries.add(tUri to uid)
+                    }
+                }
+                if (items.size() < 100) break
+                offset += 100
+            }
+            entries
+        }
 
     /**
      * Resolves full Spotify Track metadata for a list of `spotify:track:...` URIs using live `decorateContextTracks`.
@@ -772,8 +951,10 @@ class SpotifyPathfinderClient(
     }
 
     /**
-     * Adds one or more Spotify track URIs to a real Spotify playlist using live `addToPlaylist`
-     * with automatic fallback to `applyCurationsV2` (`CURATE`).
+     * Adds one or more Spotify track URIs to a real Spotify playlist using a 3-tier cascade:
+     * 1. Pathfinder `addToPlaylist`
+     * 2. Pathfinder `applyCurationsV2` (`CURATE`)
+     * 3. Regional `spclient /playlist/v2/playlist/{id}/changes` (`ADD`)
      */
     suspend fun addTracksToPlaylist(spotifyPlaylistId: String, trackUris: List<String>): SpotifyWriteResult {
         if (trackUris.isEmpty()) return SpotifyWriteResult.SUCCESS
@@ -793,33 +974,102 @@ class SpotifyPathfinderClient(
         if (firstErr is SpotifyUnauthorizedException) return SpotifyWriteResult.UNAUTHORIZED
         if (firstErr is SpotifyRateLimitedException) return SpotifyWriteResult.RATE_LIMITED
         if (first.isSuccess && isMutationResponseValid(first.getOrNull().orEmpty())) {
+            lastHttpDiagnostic = "Added ${trackUris.size} track(s) via Pathfinder"
             return SpotifyWriteResult.SUCCESS
         }
 
-        // Fallback: applyCurationsV2 (`CURATE` on playlist contextUri)
-        return applyPlaylistCuration(playlistUri, trackUris, curate = true)
+        // Tier 2: applyCurationsV2 (`CURATE` on playlist contextUri)
+        val curRes = applyPlaylistCuration(playlistUri, trackUris, curate = true)
+        if (curRes == SpotifyWriteResult.SUCCESS || curRes == SpotifyWriteResult.UNAUTHORIZED) return curRes
+
+        // Tier 3: Direct spclient /playlist/{id}/changes ADD delta
+        return postPlaylistSpclientChanges(
+            spotifyPlaylistId = spotifyPlaylistId,
+            jsonBody = SpclientPlaylistPayloads.addTracksBody(trackUris)
+        )
     }
 
     /**
-     * Removes a Spotify track from a real Spotify playlist via `applyCurationsV2` (`UNCURATE`,
-     * which works directly by track URI without needing item UIDs) with `removeFromPlaylist` UID fallback.
+     * Removes one or more tracks from a real Spotify playlist using a 3-tier cascade:
+     * 1. Pathfinder `removeFromPlaylist` (exact item `uids` when available)
+     * 2. Pathfinder `applyCurationsV2` (`UNCURATE` by track URI)
+     * 3. Direct `spclient /playlist/v2/playlist/{id}/changes` (`REM` by URI)
      */
     suspend fun removeTrackFromPlaylist(spotifyPlaylistId: String, trackUri: String, itemUid: String? = null): SpotifyWriteResult {
         val playlistUri = "spotify:playlist:$spotifyPlaylistId"
         if (!itemUid.isNullOrBlank()) {
-            val remVars = JsonObject().apply {
-                addProperty("playlistUri", playlistUri)
-                add("uids", JsonArray().apply { add(itemUid) })
-            }
-            val res = runCatching { query("removeFromPlaylist", HASH_PLAYLIST_MUTATION, remVars) }
-            val err = res.exceptionOrNull()
-            if (err is SpotifyUnauthorizedException) return SpotifyWriteResult.UNAUTHORIZED
-            if (err is SpotifyRateLimitedException) return SpotifyWriteResult.RATE_LIMITED
-            if (res.isSuccess && isMutationResponseValid(res.getOrNull().orEmpty())) {
-                return SpotifyWriteResult.SUCCESS
+            val uidRes = removeUidsFromPlaylist(spotifyPlaylistId, listOf(itemUid))
+            if (uidRes == SpotifyWriteResult.SUCCESS || uidRes == SpotifyWriteResult.UNAUTHORIZED) return uidRes
+        }
+        val curRes = applyPlaylistCuration(playlistUri, listOf(trackUri), curate = false)
+        if (curRes == SpotifyWriteResult.SUCCESS || curRes == SpotifyWriteResult.UNAUTHORIZED) return curRes
+
+        return postPlaylistSpclientChanges(
+            spotifyPlaylistId = spotifyPlaylistId,
+            jsonBody = SpclientPlaylistPayloads.removeTracksBody(listOf(trackUri))
+        )
+    }
+
+    suspend fun removeUidsFromPlaylist(spotifyPlaylistId: String, uids: List<String>): SpotifyWriteResult {
+        if (uids.isEmpty()) return SpotifyWriteResult.SUCCESS
+        val playlistUri = "spotify:playlist:$spotifyPlaylistId"
+        val remVars = JsonObject().apply {
+            addProperty("playlistUri", playlistUri)
+            add("uids", JsonArray().apply { uids.forEach { add(it) } })
+        }
+        val res = runCatching { query("removeFromPlaylist", HASH_PLAYLIST_MUTATION, remVars) }
+        val err = res.exceptionOrNull()
+        if (err is SpotifyUnauthorizedException) return SpotifyWriteResult.UNAUTHORIZED
+        if (err is SpotifyRateLimitedException) return SpotifyWriteResult.RATE_LIMITED
+        if (res.isSuccess && isMutationResponseValid(res.getOrNull().orEmpty())) {
+            lastHttpDiagnostic = "Removed ${uids.size} item(s) via Pathfinder UID"
+            return SpotifyWriteResult.SUCCESS
+        }
+        return SpotifyWriteResult.FAILED
+    }
+
+    /**
+     * Reorders a track inside a real Spotify playlist using live Pathfinder `moveItemsInPlaylist`.
+     */
+    suspend fun moveTrackInPlaylist(
+        spotifyPlaylistId: String,
+        itemUid: String,
+        beforeUid: String? = null,
+        afterUid: String? = null
+    ): SpotifyWriteResult {
+        val playlistUri = "spotify:playlist:$spotifyPlaylistId"
+        val movePos = JsonObject().apply {
+            when {
+                beforeUid != null -> {
+                    addProperty("moveType", "BEFORE_UID")
+                    addProperty("fromUid", beforeUid)
+                }
+                afterUid != null -> {
+                    addProperty("moveType", "AFTER_UID")
+                    addProperty("fromUid", afterUid)
+                }
+                else -> {
+                    addProperty("moveType", "TOP_OF_PLAYLIST")
+                    add("fromUid", JsonNull.INSTANCE)
+                }
             }
         }
-        return applyPlaylistCuration(playlistUri, listOf(trackUri), curate = false)
+        val vars = JsonObject().apply {
+            addProperty("playlistUri", playlistUri)
+            add("uids", JsonArray().apply { add(itemUid) })
+            add("newPosition", movePos)
+        }
+        val res = runCatching { query("moveItemsInPlaylist", HASH_PLAYLIST_MUTATION, vars) }
+        val err = res.exceptionOrNull()
+        if (err is SpotifyUnauthorizedException) return SpotifyWriteResult.UNAUTHORIZED
+        if (err is SpotifyRateLimitedException) return SpotifyWriteResult.RATE_LIMITED
+        return if (res.isSuccess && isMutationResponseValid(res.getOrNull().orEmpty())) {
+            lastHttpDiagnostic = "Reordered track on Spotify playlist"
+            SpotifyWriteResult.SUCCESS
+        } else {
+            lastHttpDiagnostic = "moveItemsInPlaylist failed: ${res.getOrNull()?.take(100) ?: err?.message}"
+            SpotifyWriteResult.FAILED
+        }
     }
 
     private suspend fun applyPlaylistCuration(
@@ -857,47 +1107,99 @@ class SpotifyPathfinderClient(
     }
 
     /**
-     * Creates a real playlist on the user's Spotify account via `spclient.wg.spotify.com/playlist/v2/playlist`
-     * and attaches it to the user's Spotify rootlist (`/playlist/v2/user/{username}/rootlist/changes`).
-     * Returns the new Spotify playlist ID (without `sp_pl:` prefix), or null on failure.
+     * Dynamically resolves Spotify's regional `spclient` playlist host via `apresolve.spotify.com`
+     * (matching Spotify Web Player's `x-resolve` bootstrap), with fallback to `spclient.wg.spotify.com`.
+     */
+    suspend fun resolveSpclientBaseUrl(): String = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        if (now - lastSpclientResolveMs < 30 * 60_000L && activeSpclientBaseUrl.isNotBlank()) {
+            return@withContext activeSpclientBaseUrl
+        }
+        val resolved = runCatching {
+            val req = Request.Builder()
+                .url(APRESOLVE_SPCLIENT_URL)
+                .header("User-Agent", UA)
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val raw = resp.body?.string().orEmpty()
+                val arr = JsonParser.parseString(raw).asJsonObject.getAsJsonArray("spclient")
+                val host = arr?.firstOrNull()?.asString?.removeSuffix(":443")?.trim()
+                if (!host.isNullOrBlank()) "https://$host/playlist/v2" else null
+            }
+        }.getOrNull()
+        lastSpclientResolveMs = now
+        if (!resolved.isNullOrBlank()) {
+            activeSpclientBaseUrl = resolved
+        }
+        activeSpclientBaseUrl
+    }
+
+    /**
+     * Resolves the canonical Spotify username (required by `/playlist/v2/user/{username}/rootlist/changes`)
+     * and persists it in [SpotifySessionStore] so future rootlist calls are instant.
+     */
+    suspend fun resolveCanonicalUsername(): String? = withContext(Dispatchers.IO) {
+        val session = sessionStore.getCurrent()
+        val stored = session.userId.removePrefix("spotify:user:").trim()
+        if (stored.isNotBlank() && stored != "spotify_user" && stored != session.displayName) {
+            return@withContext stored
+        }
+        val fromProfile = runCatching { fetchProfile()?.id }.getOrNull()
+            ?.removePrefix("spotify:user:")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && it != "spotify_user" }
+        if (fromProfile != null) {
+            if (fromProfile != session.userId) {
+                sessionStore.saveSession(session.copy(userId = fromProfile))
+            }
+            return@withContext fromProfile
+        }
+        stored.takeIf { it.isNotBlank() && it != "spotify_user" }
+    }
+
+    /**
+     * Creates a real playlist on the user's Spotify account via regional `spclient/playlist/v2/playlist`
+     * using Spotify's EXACT `n7.toJSON` schema (`{"ops":[...]}` with NO top-level `"info"`)
+     * and attaches it to the user's Spotify rootlist (`/user/{username}/rootlist/changes`).
      */
     suspend fun createPlaylist(name: String, description: String = ""): String? = withContext(Dispatchers.IO) {
         val session = sessionStore.getCurrent()
-        if (session.accessToken.isBlank()) return@withContext null
-        val ct = ensureFreshClientToken(forceRefresh = false)
-
-        val delta = JsonObject().apply {
-            add("ops", JsonArray().apply {
-                add(JsonObject().apply {
-                    addProperty("kind", "UPDATE_LIST_ATTRIBUTES")
-                    add("updateListAttributes", JsonObject().apply {
-                        add("newAttributes", JsonObject().apply {
-                            add("values", JsonObject().apply {
-                                addProperty("name", name.trim())
-                                if (description.isNotBlank()) addProperty("description", description.trim())
-                                add("formatAttributes", JsonArray())
-                                add("pictureSize", JsonArray())
-                            })
-                            add("noValue", JsonArray())
-                        })
-                    })
-                })
-            })
-            add("info", JsonObject().apply {
-                add("source", JsonObject().apply { addProperty("client", "WEBPLAYER") })
-            })
-        }
-
-        val resp = executeSpclientPost("$SPCLIENT_PLAYLIST_V2/playlist", delta.toString(), session.accessToken, ct)
-        if (resp.code == 401) {
+        if (session.accessToken.isBlank()) {
             _tokenRefreshNeeded.tryEmit(Unit)
             return@withContext null
         }
-        if (resp.code !in 200..299) return@withContext null
+        val ct = ensureFreshClientToken(forceRefresh = false)
+        val payload = SpclientPlaylistPayloads.createPlaylistBody(name, description)
+        val bases = LinkedHashSet<String>().apply {
+            add(resolveSpclientBaseUrl())
+            add(SPCLIENT_PLAYLIST_V2)
+        }
 
-        val createdUri = runCatching {
-            JsonParser.parseString(resp.body).asJsonObject.get("uri")?.asString.orEmpty()
-        }.getOrDefault("")
+        var createdUri = ""
+        for (base in bases) {
+            val resp = runCatching {
+                executeSpclientPost("$base/playlist", payload, session.accessToken, ct)
+            }.getOrNull() ?: continue
+            if (resp.code == 401) {
+                _tokenRefreshNeeded.tryEmit(Unit)
+                lastHttpDiagnostic = "POST /playlist -> HTTP 401 (refreshing token)"
+                return@withContext null
+            }
+            if (resp.code in 200..299) {
+                createdUri = runCatching {
+                    JsonParser.parseString(resp.body).asJsonObject.get("uri")?.asString.orEmpty()
+                }.getOrDefault("")
+                if (createdUri.isNotBlank()) {
+                    lastHttpDiagnostic = "Created playlist via $base"
+                    break
+                }
+            } else {
+                lastHttpDiagnostic = "POST $base/playlist -> HTTP ${resp.code}: ${resp.body.take(80)}"
+            }
+        }
+
         val spPlaylistId = createdUri.substringAfter("spotify:playlist:", "").takeIf { it.isNotBlank() }
             ?: return@withContext null
 
@@ -912,133 +1214,90 @@ class SpotifyPathfinderClient(
     suspend fun setPlaylistInRootlist(spotifyPlaylistId: String, add: Boolean): SpotifyWriteResult =
         withContext(Dispatchers.IO) {
             val session = sessionStore.getCurrent()
-            if (session.accessToken.isBlank()) return@withContext SpotifyWriteResult.UNAUTHORIZED
-            val username = session.userId.takeIf { it.isNotBlank() && it != "spotify_user" }
-                ?: runCatching { fetchProfile()?.id }.getOrNull()?.takeIf { it.isNotBlank() }
-                ?: return@withContext SpotifyWriteResult.FAILED
+            if (session.accessToken.isBlank()) {
+                _tokenRefreshNeeded.tryEmit(Unit)
+                return@withContext SpotifyWriteResult.UNAUTHORIZED
+            }
+            val username = resolveCanonicalUsername()
+            if (username.isNullOrBlank()) {
+                lastHttpDiagnostic = "Rootlist sync skipped: canonical Spotify username unavailable"
+                return@withContext SpotifyWriteResult.FAILED
+            }
 
             val ct = ensureFreshClientToken(forceRefresh = false)
             val playlistUri = "spotify:playlist:$spotifyPlaylistId"
-
-            val opObj = if (add) {
-                JsonObject().apply {
-                    addProperty("kind", "ADD")
-                    add("add", JsonObject().apply {
-                        addProperty("addFirst", true)
-                        add("items", JsonArray().apply {
-                            add(JsonObject().apply {
-                                addProperty("uri", playlistUri)
-                                add("attributes", JsonObject().apply {
-                                    addProperty("timestamp", System.currentTimeMillis().toString())
-                                    add("formatAttributes", JsonArray())
-                                    add("availableSignals", JsonArray())
-                                })
-                            })
-                        })
-                    })
-                }
+            val body = if (add) {
+                SpclientPlaylistPayloads.rootlistAddBody(playlistUri)
             } else {
-                JsonObject().apply {
-                    addProperty("kind", "REM")
-                    add("rem", JsonObject().apply {
-                        addProperty("itemsAsKey", true)
-                        add("items", JsonArray().apply {
-                            add(JsonObject().apply { addProperty("uri", playlistUri) })
-                        })
-                    })
-                }
-            }
-
-            val changes = JsonObject().apply {
-                add("deltas", JsonArray().apply {
-                    add(JsonObject().apply {
-                        add("ops", JsonArray().apply { add(opObj) })
-                        add("info", JsonObject().apply {
-                            add("source", JsonObject().apply { addProperty("client", "WEBPLAYER") })
-                        })
-                    })
-                })
-                addProperty("wantResultingRevisions", false)
-                addProperty("wantSyncResult", false)
-                add("nonces", JsonArray())
+                SpclientPlaylistPayloads.rootlistRemoveBody(playlistUri)
             }
 
             val encodedUser = java.net.URLEncoder.encode(username, "UTF-8")
-            val resp = executeSpclientPost(
-                "$SPCLIENT_PLAYLIST_V2/user/$encodedUser/rootlist/changes",
-                changes.toString(),
-                session.accessToken,
-                ct
-            )
-            when {
-                resp.code in 200..299 -> SpotifyWriteResult.SUCCESS
-                resp.code == 401 -> {
-                    _tokenRefreshNeeded.tryEmit(Unit)
-                    SpotifyWriteResult.UNAUTHORIZED
-                }
-                resp.code == 429 -> SpotifyWriteResult.RATE_LIMITED
-                else -> SpotifyWriteResult.FAILED
+            val bases = LinkedHashSet<String>().apply {
+                add(resolveSpclientBaseUrl())
+                add(SPCLIENT_PLAYLIST_V2)
             }
+            var lastCode = 0
+            for (base in bases) {
+                val resp = runCatching {
+                    executeSpclientPost("$base/user/$encodedUser/rootlist/changes", body, session.accessToken, ct)
+                }.getOrNull() ?: continue
+                lastCode = resp.code
+                when {
+                    resp.code in 200..299 -> {
+                        lastHttpDiagnostic = if (add) "Added playlist to Spotify rootlist" else "Removed playlist from Spotify rootlist"
+                        return@withContext SpotifyWriteResult.SUCCESS
+                    }
+                    resp.code == 401 -> {
+                        _tokenRefreshNeeded.tryEmit(Unit)
+                        return@withContext SpotifyWriteResult.UNAUTHORIZED
+                    }
+                    resp.code == 429 -> return@withContext SpotifyWriteResult.RATE_LIMITED
+                    else -> lastHttpDiagnostic = "rootlist/changes HTTP ${resp.code}: ${resp.body.take(80)}"
+                }
+            }
+            if (lastCode == 429) SpotifyWriteResult.RATE_LIMITED else SpotifyWriteResult.FAILED
         }
 
     /**
-     * Renames or updates description of a real Spotify playlist via `spclient.wg.spotify.com/playlist/v2/playlist/{id}/changes`.
+     * Renames or updates description of a real Spotify playlist via regional `spclient/playlist/v2/playlist/{id}/changes`.
      */
     suspend fun updatePlaylistDetails(spotifyPlaylistId: String, name: String, description: String? = null): SpotifyWriteResult =
+        postPlaylistSpclientChanges(
+            spotifyPlaylistId = spotifyPlaylistId,
+            jsonBody = SpclientPlaylistPayloads.updateListAttributesBody(name, description)
+        )
+
+    private suspend fun postPlaylistSpclientChanges(spotifyPlaylistId: String, jsonBody: String): SpotifyWriteResult =
         withContext(Dispatchers.IO) {
             val session = sessionStore.getCurrent()
-            if (session.accessToken.isBlank()) return@withContext SpotifyWriteResult.UNAUTHORIZED
+            if (session.accessToken.isBlank()) {
+                _tokenRefreshNeeded.tryEmit(Unit)
+                return@withContext SpotifyWriteResult.UNAUTHORIZED
+            }
             val ct = ensureFreshClientToken(forceRefresh = false)
-
-            val valuesObj = JsonObject().apply {
-                addProperty("name", name.trim())
-                if (!description.isNullOrBlank()) addProperty("description", description.trim())
-                add("formatAttributes", JsonArray())
-                add("pictureSize", JsonArray())
+            val bases = LinkedHashSet<String>().apply {
+                add(resolveSpclientBaseUrl())
+                add(SPCLIENT_PLAYLIST_V2)
             }
-            val noValueArr = JsonArray().apply {
-                if (description != null && description.isBlank()) add("LIST_DESCRIPTION")
-            }
-
-            val changes = JsonObject().apply {
-                add("deltas", JsonArray().apply {
-                    add(JsonObject().apply {
-                        add("ops", JsonArray().apply {
-                            add(JsonObject().apply {
-                                addProperty("kind", "UPDATE_LIST_ATTRIBUTES")
-                                add("updateListAttributes", JsonObject().apply {
-                                    add("newAttributes", JsonObject().apply {
-                                        add("values", valuesObj)
-                                        add("noValue", noValueArr)
-                                    })
-                                })
-                            })
-                        })
-                        add("info", JsonObject().apply {
-                            add("source", JsonObject().apply { addProperty("client", "WEBPLAYER") })
-                        })
-                    })
-                })
-                addProperty("wantResultingRevisions", false)
-                addProperty("wantSyncResult", false)
-                add("nonces", JsonArray())
-            }
-
-            val resp = executeSpclientPost(
-                "$SPCLIENT_PLAYLIST_V2/playlist/$spotifyPlaylistId/changes",
-                changes.toString(),
-                session.accessToken,
-                ct
-            )
-            when {
-                resp.code in 200..299 -> SpotifyWriteResult.SUCCESS
-                resp.code == 401 -> {
-                    _tokenRefreshNeeded.tryEmit(Unit)
-                    SpotifyWriteResult.UNAUTHORIZED
+            for (base in bases) {
+                val resp = runCatching {
+                    executeSpclientPost("$base/playlist/$spotifyPlaylistId/changes", jsonBody, session.accessToken, ct)
+                }.getOrNull() ?: continue
+                when {
+                    resp.code in 200..299 -> {
+                        lastHttpDiagnostic = "Updated Spotify playlist via spclient"
+                        return@withContext SpotifyWriteResult.SUCCESS
+                    }
+                    resp.code == 401 -> {
+                        _tokenRefreshNeeded.tryEmit(Unit)
+                        return@withContext SpotifyWriteResult.UNAUTHORIZED
+                    }
+                    resp.code == 429 -> return@withContext SpotifyWriteResult.RATE_LIMITED
+                    else -> lastHttpDiagnostic = "playlist/changes HTTP ${resp.code}: ${resp.body.take(80)}"
                 }
-                resp.code == 429 -> SpotifyWriteResult.RATE_LIMITED
-                else -> SpotifyWriteResult.FAILED
             }
+            SpotifyWriteResult.FAILED
         }
 
     private fun executeSpclientPost(url: String, jsonBody: String, token: String, clientToken: String): RawHttpResp {

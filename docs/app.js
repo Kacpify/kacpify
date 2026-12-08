@@ -42,7 +42,20 @@
     });
   }
 
-  // 3. Interactive Spotify <-> Kacpify two-way sync heart preview
+  // 3. Interactive Kacpify 2.0 accent color preview
+  const swatches = document.querySelectorAll(".accent-swatch");
+  swatches.forEach((btn) => {
+    const hex = btn.getAttribute("data-accent");
+    if (hex) btn.style.background = hex;
+    btn.addEventListener("click", () => {
+      const rgb = btn.getAttribute("data-rgb");
+      if (hex) document.documentElement.style.setProperty("--accent", hex);
+      if (rgb) document.documentElement.style.setProperty("--accent-rgb", rgb);
+      swatches.forEach((s) => s.classList.toggle("active", s === btn));
+    });
+  });
+
+  // 4. Interactive Spotify <-> Kacpify two-way sync heart preview
   const likeBtn = document.getElementById("demo-like-btn");
   const syncChip = document.getElementById("sync-chip");
   const syncChipText = document.getElementById("sync-chip-text");
@@ -58,12 +71,12 @@
       clearTimeout(syncTimer);
       syncTimer = window.setTimeout(() => {
         syncChip.classList.remove("flash");
-        syncChipText.textContent = "Spotify Synced";
+        syncChipText.textContent = "Spotify Native";
       }, 1500);
     });
   }
 
-  // 4. Autofocus synced lyrics preview loop
+  // 5. Autofocus synced lyrics preview loop
   const lyricsTrack = document.getElementById("demo-lyrics-track");
   const progressBar = document.getElementById("demo-progress");
   const elapsedLabel = document.getElementById("demo-elapsed");
@@ -84,7 +97,7 @@
     }, 2600);
   }
 
-  // 5. Fetch latest GitHub Release dynamically for 1-click APK download
+  // 6. Fetch latest GitHub Release dynamically for 1-click APK download
   const formatSize = (bytes) => {
     if (!bytes || bytes <= 0) return "";
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -106,7 +119,7 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
 
-      const tag = data.tag_name || "Latest";
+      const tag = data.tag_name || "v2.0.0";
       const assets = Array.isArray(data.assets) ? data.assets : [];
       const releaseApk =
         assets.find((a) => /release.*\.apk$/i.test(a.name || "")) ||
@@ -116,7 +129,7 @@
       const sizeStr = releaseApk ? formatSize(releaseApk.size) : "";
 
       if (versionPill) {
-        versionPill.textContent = `Android 8.0+ • ${tag}${sizeStr ? ` • ${sizeStr}` : ""}`;
+        versionPill.textContent = `Kacpify ${tag} • Android 8.0+${sizeStr ? ` • ${sizeStr}` : ""}`;
       }
       if (downloadBtn) downloadBtn.href = apkUrl;
       if (downloadMeta) downloadMeta.textContent = tag;
@@ -131,7 +144,7 @@
       }
       if (releaseNotes) {
         releaseNotes.textContent = (data.body && data.body.trim()) ||
-          "Two-way real-time Spotify sync, 2020-hardware performance engine, autofocus lyrics, and in-app auto-updates.";
+          "100% Spotify-native sync, 5-band Audio DSP studio, 52+ features, 34+ UI customizations, and permanently signed in-app updates.";
       }
       if (releaseDownloadBtn) {
         releaseDownloadBtn.href = apkUrl;
@@ -140,7 +153,7 @@
     } catch (_) {
       if (releaseNotes) {
         releaseNotes.textContent =
-          "Download the latest signed APK directly from GitHub Releases. Kacpify checks for future updates automatically inside the app.";
+          "Download the latest permanently signed Kacpify 2.0 APK directly from GitHub Releases. Kacpify checks for future updates automatically inside the app.";
       }
     }
   }

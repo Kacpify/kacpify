@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#050608" />
-  <meta name="description" content="Kacpify — Minimal dark Android music client with real-time two-way Spotify sync, autofocus lyrics, and zero-lag performance." />
-  <title>Kacpify — Music, distilled.</title>
+  <meta name="description" content="Kacpify 2.0 — 100% Spotify-native dark glass Android music player with 52+ features, 5-band Audio DSP, 34+ UI customizations, and zero-lag performance." />
+  <title>Kacpify 2.0 — Music, distilled.</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -20,6 +20,7 @@
       <a href="#" class="brand">
         <span class="brand-mark" aria-hidden="true"></span>
         <span>Kacpify</span>
+        <span class="brand-ver">2.0</span>
       </a>
       <div class="nav-links">
         <a href="#features">Features</a>
@@ -35,29 +36,35 @@
       <div class="hero-copy">
         <div class="eyebrow reveal" style="--delay: 0ms">
           <span class="pulse-dot" aria-hidden="true"></span>
-          <span id="version-pill">Android 8.0+ • Latest Release</span>
+          <span id="version-pill">Kacpify 2.0 • Android 8.0+</span>
         </div>
 
         <h1 class="hero-title reveal" style="--delay: 80ms">
-          Your Spotify library.<br />
+          100% Spotify-native.<br />
           <span class="muted">Zero lag. Pure dark glass.</span>
         </h1>
 
         <p class="hero-sub reveal" style="--delay: 150ms">
-          A native Jetpack Compose music player with real-time two-way Spotify sync,
-          autofocus synced lyrics, in-app updates, and an adaptive engine tuned to stay
-          smooth even on a 2020 budget phone.
+          Every playlist, like, reorder, and follow syncs straight to your real Spotify account.
+          Now rebuilt for 2.0 with a 5-band Audio DSP studio, 52+ playback features, 34+ UI controls,
+          permanently signed in-app updates, and smooth 60fps performance even on 2020 hardware.
         </p>
 
-        <div class="hero-actions reveal" style="--delay: 220ms">
+        <div class="hero-stats reveal" style="--delay: 190ms" aria-label="Kacpify 2.0 highlights">
+          <div class="stat-pill"><strong>100%</strong> Spotify-native</div>
+          <div class="stat-pill"><strong>52+</strong> Features &amp; DSP</div>
+          <div class="stat-pill"><strong>34+</strong> UI Controls</div>
+        </div>
+
+        <div class="hero-actions reveal" style="--delay: 230ms">
           <a id="download-btn" href="https://github.com/Kacpify/kacpify/releases/latest" class="btn-primary glass-reactive">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 3v12" />
               <path d="m7 10 5 5 5-5" />
               <path d="M5 20h14" />
             </svg>
-            <span id="download-label">Download APK</span>
-            <span id="download-meta" class="btn-meta">Latest</span>
+            <span id="download-label">Download Kacpify 2.0</span>
+            <span id="download-meta" class="btn-meta">v2.0.0</span>
           </a>
           <a href="https://github.com/Kacpify/kacpify" target="_blank" rel="noopener noreferrer" class="btn-ghost glass-reactive">
             View Source
@@ -72,10 +79,10 @@
           <div class="phone-aura" aria-hidden="true"></div>
 
           <div class="phone-top">
-            <span class="phone-context">PLAYING FROM LIKED SONGS</span>
+            <span class="phone-context">SPOTIFY PLAYLIST • LIVE</span>
             <span class="sync-chip" id="sync-chip">
               <span class="sync-dot"></span>
-              <span id="sync-chip-text">Spotify Synced</span>
+              <span id="sync-chip-text">Spotify Native</span>
             </span>
           </div>
 
@@ -104,14 +111,14 @@
             </div>
             <div class="scrubber-times">
               <span id="demo-elapsed">1:14</span>
-              <span class="codec-pill">OPUS 160K</span>
+              <span class="codec-pill">EQ • OPUS 160K</span>
               <span>-2:49</span>
             </div>
           </div>
 
           <!-- Autofocus Synced Lyrics Mini Card -->
           <div class="lyrics-preview" aria-live="off">
-            <div class="lyrics-label">AUTOFOCUS LYRICS</div>
+            <div class="lyrics-label">AUTOFOCUS LYRICS • 0.0S</div>
             <div class="lyrics-viewport">
               <div class="lyrics-track" id="demo-lyrics-track">
                 <p class="lyric-line">Waiting in a car</p>
@@ -123,47 +130,72 @@
             </div>
           </div>
         </div>
-        <p class="stage-caption">Tap the heart to preview real-time Spotify ↔ Kacpify sync.</p>
+
+        <div class="accent-bar" role="group" aria-label="Preview UI accent color">
+          <button type="button" class="accent-swatch active" data-accent="#1ed760" data-rgb="30, 215, 96" aria-label="Spotify Green"></button>
+          <button type="button" class="accent-swatch" data-accent="#3b82f6" data-rgb="59, 130, 246" aria-label="Electric Blue"></button>
+          <button type="button" class="accent-swatch" data-accent="#f43f5e" data-rgb="244, 63, 94" aria-label="Crimson Rose"></button>
+          <button type="button" class="accent-swatch" data-accent="#a855f7" data-rgb="168, 85, 247" aria-label="Amethyst"></button>
+          <button type="button" class="accent-swatch" data-accent="#f59e0b" data-rgb="245, 158, 11" aria-label="Amber Gold"></button>
+          <button type="button" class="accent-swatch" data-accent="#f4f6f8" data-rgb="244, 246, 248" aria-label="Pure White"></button>
+        </div>
+        <p class="stage-caption">Tap the heart or swatches to test Kacpify 2.0 sync &amp; accents.</p>
       </div>
     </section>
 
     <!-- Core Capabilities -->
     <section class="section" id="features">
       <div class="section-head reveal">
-        <span class="section-kicker">Architecture</span>
-        <h2>Built for speed, synced for real.</h2>
+        <span class="section-kicker">Kacpify 2.0 Architecture</span>
+        <h2>Built for speed, integrated for real.</h2>
       </div>
 
-      <div class="grid-4">
-        <article class="card glass-reactive reveal" style="--delay: 40ms">
+      <div class="grid-6">
+        <article class="card glass-reactive reveal" style="--delay: 30ms">
           <div class="card-index">01</div>
-          <h3>Two-Way Spotify Sync</h3>
+          <h3>100% Spotify-Native Sync</h3>
           <p>
-            Like or unlike any track in Kacpify — even songs discovered through Search or Radio — and your real Spotify library updates immediately. Changes made inside Spotify mirror back automatically on resume.
+            No local vs. Spotify split. Create, rename, reorder, duplicate, and deduplicate real Spotify playlists right from Kacpify — with an offline mutation queue that automatically replays changes when you reconnect.
           </p>
         </article>
 
-        <article class="card glass-reactive reveal" style="--delay: 110ms">
+        <article class="card glass-reactive reveal" style="--delay: 80ms">
           <div class="card-index">02</div>
-          <h3>2020-Hardware Smooth</h3>
+          <h3>Audio DSP &amp; EQ Studio</h3>
           <p>
-            Auto-detects RAM, CPU, and Android version. Disables heavy offscreen layers on Android 8–12, pre-blurs artwork once in 48×48 software passes, and decodes RGB_565 thumbnails to cut bitmap RAM in half.
+            Hardware 5-band Equalizer with 8 presets, Bass Boost, 3D Virtualizer, Loudness Enhancer, Crossfade (0–12s), Speed &amp; Pitch (Slowed / Nightcore), Mono Downmix, Skip Silence, and A-B Looping.
+          </p>
+        </article>
+
+        <article class="card glass-reactive reveal" style="--delay: 130ms">
+          <div class="card-index">03</div>
+          <h3>34+ UI Customizations</h3>
+          <p>
+            6 dark themes including True OLED, 12 accents + Custom Hex + Album-Driven Accent, 4 Now Playing layouts (Classic, Full-Bleed, Compact, Vinyl), 4 seekbar styles, custom glass opacity, fonts, density, and Home visibility.
           </p>
         </article>
 
         <article class="card glass-reactive reveal" style="--delay: 180ms">
-          <div class="card-index">03</div>
-          <h3>Autofocus Lyrics</h3>
+          <div class="card-index">04</div>
+          <h3>Playback &amp; Queue Pro</h3>
           <p>
-            Time-coded LRCLIB lyrics lock cleanly to the upper-center reading band and glide line-to-line with zero 4Hz list recompositions. Tap any line to jump straight to that beat.
+            Bluetooth auto-play, Shake-to-Skip, double-tap artwork actions, customizable left/right track swipe gestures, Sleep Timer Pro with 15s fade-out &amp; End-of-Track, Resume on Startup, and Save Queue to Spotify.
           </p>
         </article>
 
-        <article class="card glass-reactive reveal" style="--delay: 250ms">
-          <div class="card-index">04</div>
-          <h3>In-App Auto-Updater</h3>
+        <article class="card glass-reactive reveal" style="--delay: 230ms">
+          <div class="card-index">05</div>
+          <h3>Autofocus Lyrics &amp; 2020-Phone Speed</h3>
           <p>
-            Checks GitHub Releases automatically, streams the signed APK with live progress, and hands off straight to Android's package installer — no browser tabs required.
+            Synced LRCLIB lyrics with live ±2.0s offset, quote sharing, and zero 4Hz recompositions. Adaptive performance tiers disable expensive offscreen blur layers on older phones while keeping flagship glass crisp.
+          </p>
+        </article>
+
+        <article class="card glass-reactive reveal" style="--delay: 280ms">
+          <div class="card-index">06</div>
+          <h3>Permanently Signed Updates</h3>
+          <p>
+            Signed with a dedicated 4096-bit release certificate verified pre-install. Kacpify checks GitHub Releases automatically, matches your build flavor, and updates cleanly in-place — plus JSON settings backup &amp; restore.
           </p>
         </article>
       </div>
@@ -174,18 +206,22 @@
       <div class="release-panel glass-reactive reveal">
         <div class="release-meta">
           <span class="section-kicker">Latest Release</span>
-          <h2 id="release-title">Kacpify for Android</h2>
+          <h2 id="release-title">Kacpify 2.0 for Android</h2>
           <p id="release-date" class="release-sub">Fetched live from GitHub Releases</p>
         </div>
 
         <div class="release-notes" id="release-notes">
-          <p>Checking GitHub Releases for the newest build and changelog...</p>
+          <p>Checking GitHub Releases for the newest Kacpify 2.0 build and changelog...</p>
         </div>
+
+        <p class="upgrade-note">
+          <strong>Upgrading from v1.x?</strong> Uninstall your v1.x APK once before installing v2.0.0 to switch onto the permanent release signing certificate. Every future 2.x update installs in-place automatically.
+        </p>
 
         <div class="release-footer">
           <div class="install-steps">
             <span><strong>1.</strong> Download APK</span>
-            <span><strong>2.</strong> Open &amp; allow installs</span>
+            <span><strong>2.</strong> Open &amp; install</span>
             <span><strong>3.</strong> Sign in to Spotify</span>
           </div>
           <a id="release-download-btn" href="https://github.com/Kacpify/kacpify/releases/latest" class="btn-primary compact">
@@ -198,7 +234,7 @@
 
   <footer class="footer">
     <div class="footer-inner">
-      <span>Kacpify — Android 8.0+ (API 26+)</span>
+      <span>Kacpify 2.0 — Android 8.0+ (API 26+)</span>
       <div class="footer-links">
         <a href="https://github.com/Kacpify/kacpify" target="_blank" rel="noopener noreferrer">Repository</a>
         <a href="https://github.com/Kacpify/kacpify/releases" target="_blank" rel="noopener noreferrer">All Releases</a>

@@ -10,10 +10,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.kacpify.app.data.local.AppThemeMode
 import com.kacpify.app.data.local.ArtworkCornerStyle
 import com.kacpify.app.data.local.GlassTintPreset
 import com.kacpify.app.data.local.KacpifySettings
 import com.kacpify.app.data.local.MotionIntensity
+import com.kacpify.app.data.local.SurfaceContrast
 import com.kacpify.app.ui.glass.LiquidGlassStyle
 import com.kacpify.app.ui.glass.LiquidGlassTier
 import com.kacpify.app.ui.glass.LocalGlassLightState
@@ -25,7 +27,7 @@ val LocalKacpifyBackground = staticCompositionLocalOf { SpotifyBlack }
 val LocalKacpifySurface = staticCompositionLocalOf { SpotifySurface }
 val LocalArtworkCornerStyle = staticCompositionLocalOf { ArtworkCornerStyle.SOFT }
 val LocalAnimationsEnabled = staticCompositionLocalOf { true }
-val LocalMotionIntensity = staticCompositionLocalOf { MotionIntensity.HYPER }
+val LocalMotionIntensity = staticCompositionLocalOf { MotionIntensity.FLUID }
 val LocalGlassEnabled = staticCompositionLocalOf { true }
 
 @Composable
@@ -48,10 +50,11 @@ fun rememberKacpifyGlassStyle(
         else -> Color(preset.colorHex).copy(alpha = preset.strength * 0.85f)
     }
 
+    val opacityMult = (settings.glassOpacity / 0.65f).coerceIn(0.35f, 1.55f)
     val baseSurface = if (settings.usePureBlackBackground) {
-        Color(0xFF050609).copy(alpha = (surfaceAlpha + 0.14f).coerceIn(0.18f, 0.54f))
+        Color(0xFF050609).copy(alpha = ((surfaceAlpha + 0.14f) * opacityMult).coerceIn(0.10f, 0.72f))
     } else {
-        Color(0xFF0A0C12).copy(alpha = (surfaceAlpha + 0.12f).coerceIn(0.16f, 0.50f))
+        Color(0xFF0A0C12).copy(alpha = ((surfaceAlpha + 0.12f) * opacityMult).coerceIn(0.10f, 0.68f))
     }
 
     return LiquidGlassStyle(
@@ -60,7 +63,7 @@ fun rememberKacpifyGlassStyle(
         bevelWidth = intensity.bevelDp.dp,
         refractionHeight = intensity.refractionDp.dp,
         dispersion = intensity.dispersion,
-        specularStrength = intensity.specular * 0.80f,
+        specularStrength = intensity.specular * 0.80f * settings.glassBorderStyle.alphaScale.coerceAtMost(1.4f),
         saturation = 1.32f,
         surfaceTint = baseSurface,
         glassMediumTint = mediumColor,
@@ -73,6 +76,7 @@ fun rememberKacpifyGlassStyle(
 @Composable
 fun KacpifyTheme(
     settings: KacpifySettings = KacpifySettings(),
+    dynamicAlbumAccentOverride: Color? = null,
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
@@ -80,17 +84,34 @@ fun KacpifyTheme(
         DevicePerformanceClassifier.detectForContext(context, settings.performanceMode)
     }
 
-    val accent = Color(settings.accentColor.colorHex)
+    val baseAccent = Color(settings.resolvedAccentHex)
+    val accent = if (settings.dynamicAlbumAccent && dynamicAlbumAccentOverride != null) {
+        dynamicAlbumAccentOverride
+    } else {
+        baseAccent
+    }
+
     val bg = when {
         settings.usePureBlackBackground -> SpotifyPureBlack
+        settings.themeMode == AppThemeMode.MIDNIGHT_SLATE -> Color(0xFF060B14)
+        settings.themeMode == AppThemeMode.WARM_CARBON -> Color(0xFF100E0D)
+        settings.surfaceContrast == SurfaceContrast.BALANCED && !settings.isLiquidGlassEnabled -> Color(0xFF121212)
         settings.isLiquidGlassEnabled -> Color(0xFF060608)
         else -> SpotifyBlack
     }
+
     val surface = when {
         settings.usePureBlackBackground && settings.isLiquidGlassEnabled -> Color(0xFF0B0C10)
         settings.usePureBlackBackground -> Color(0xFF0A0A0A)
+        settings.themeMode == AppThemeMode.MIDNIGHT_SLATE -> Color(0xFF0E1624)
+        settings.themeMode == AppThemeMode.WARM_CARBON -> Color(0xFF1A1715)
+        settings.surfaceContrast == SurfaceContrast.BALANCED && !settings.isLiquidGlassEnabled -> Color(0xFF1A1B1F)
         settings.isLiquidGlassEnabled -> Color(0xFF101218)
         else -> SpotifySurface
+    }
+
+    val typography = remember(settings.appFontStyle, settings.fontScale) {
+        buildKacpifyTypography(settings.appFontStyle, settings.fontScale)
     }
 
     // Disable accelerometer sensor listener on LITE devices to save CPU & battery
@@ -100,10 +121,10 @@ fun KacpifyTheme(
             perfTier != PerformanceTier.LITE
     )
 
-    val effectiveMotion = if (perfTier == PerformanceTier.LITE && settings.motionIntensity == MotionIntensity.HYPER) {
-        MotionIntensity.SUBTLE
-    } else {
-        settings.motionIntensity
+    val effectiveMotion = when {
+        !settings.animationsEnabled || settings.motionIntensity == MotionIntensity.OFF -> MotionIntensity.OFF
+        perfTier == PerformanceTier.LITE && settings.motionIntensity == MotionIntensity.HYPER -> MotionIntensity.SUBTLE
+        else -> settings.motionIntensity
     }
 
     val colorScheme = darkColorScheme(
@@ -128,7 +149,7 @@ fun KacpifyTheme(
         LocalKacpifyBackground provides bg,
         LocalKacpifySurface provides surface,
         LocalArtworkCornerStyle provides settings.artworkCornerStyle,
-        LocalAnimationsEnabled provides settings.animationsEnabled,
+        LocalAnimationsEnabled provides (settings.animationsEnabled && settings.motionIntensity != MotionIntensity.OFF),
         LocalMotionIntensity provides effectiveMotion,
         LocalGlassEnabled provides settings.isLiquidGlassEnabled,
         LocalGlassLightState provides lightState,
@@ -136,7 +157,7 @@ fun KacpifyTheme(
     ) {
         MaterialTheme(
             colorScheme = colorScheme,
-            typography = KacpifyTypography,
+            typography = typography,
             content = content
         )
     }

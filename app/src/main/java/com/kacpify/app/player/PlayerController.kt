@@ -19,6 +19,7 @@ import androidx.palette.graphics.Palette
 import coil.Coil
 import coil.request.ImageRequest
 import coil.request.SuccessResult
+import com.kacpify.app.data.local.KacpifySettings
 import com.kacpify.app.data.local.SettingsStore
 import com.kacpify.app.data.model.Track
 import com.kacpify.app.data.repository.MusicRepository
@@ -61,7 +62,11 @@ data class PlaybackUiState(
     val vibrantAccentColor: Int = 0xFF1ED760.toInt(),
     val mutedAuraColor: Int = 0xFF1F2A38.toInt(),
     val sleepTimerRemainingMs: Long? = null,
+    val sleepAtEndOfTrack: Boolean = false,
     val playbackSpeed: Float = 1.0f,
+    val playbackPitch: Float = 1.0f,
+    val loopStartMs: Long? = null,
+    val loopEndMs: Long? = null,
     val errorMessage: String? = null
 )
 
@@ -79,8 +84,14 @@ class PlayerController(
     private var radioJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var paletteJob: Job? = null
+    private var prebufferJob: Job? = null
     private var retriedTrackId: String? = null
-    private var dynamicColorsEnabled: Boolean = true
+    private var lastPrebufferedTrackId: String? = null
+    private var hasRestoredSession: Boolean = false
+    private var lastResumePersistMs: Long = 0L
+
+    @Volatile
+    private var currentSettings: KacpifySettings = KacpifySettings()
 
     private val trackLookup = LinkedHashMap<String, Track>()
 
@@ -98,9 +109,16 @@ class PlayerController(
         }
         scope.launch {
             settingsStore.settingsFlow.collect { settings ->
-                dynamicColorsEnabled = settings.dynamicArtworkColors
-                controller?.setPlaybackParameters(PlaybackParameters(settings.playbackSpeed))
-                _uiState.update { it.copy(playbackSpeed = settings.playbackSpeed) }
+                currentSettings = settings
+                controller?.setPlaybackParameters(
+                    PlaybackParameters(settings.playbackSpeed, settings.playbackPitch)
+                )
+                _uiState.update {
+                    it.copy(
+                        playbackSpeed = settings.playbackSpeed,
+                        playbackPitch = settings.playbackPitch
+                    )
+                }
             }
         }
     }
@@ -113,7 +131,14 @@ class PlayerController(
                 val mediaController = MediaController.Builder(context, token).buildAsync().await()
                 controller = mediaController
                 attachListener(mediaController)
-                syncFromPlayer(mediaController)
+                mediaController.setPlaybackParameters(
+                    PlaybackParameters(currentSettings.playbackSpeed, currentSettings.playbackPitch)
+                )
+                if (mediaController.mediaItemCount == 0) {
+                    restoreLastSessionIfEnabled(mediaController)
+                } else {
+                    syncFromPlayer(mediaController)
+                }
                 startPositionTicker()
             } catch (e: Exception) {
                 _uiState.update { it.copy(errorMessage = "Audio service unavailable: ${e.message}") }
@@ -121,10 +146,49 @@ class PlayerController(
         }
     }
 
+    private suspend fun restoreLastSessionIfEnabled(player: MediaController) {
+        if (hasRestoredSession) return
+        hasRestoredSession = true
+        val settings = settingsStore.getCurrent()
+        if (!settings.resumeOnStartup || settings.lastQueueTrackIds.isEmpty()) return
+        val restored = withContext(Dispatchers.IO) {
+            repository.getTracksByIds(settings.lastQueueTrackIds)
+        }
+        if (restored.isEmpty()) return
+        val safeIdx = settings.lastQueueIndex.coerceIn(0, restored.lastIndex)
+        restored.forEach { trackLookup[it.id] = it }
+        dataSourceFactory.registerTracks(restored)
+        player.setMediaItems(restored.map(::trackToMediaItem), safeIdx, settings.lastPositionMs.coerceAtLeast(0L))
+        player.prepare()
+        _uiState.update { it.copy(contextTitle = settings.lastContextTitle.ifBlank { "Kacpify" }) }
+        syncFromPlayer(player)
+    }
+
+    private fun persistResumeSnapshotIfNeeded(player: MediaController, force: Boolean = false) {
+        if (!currentSettings.resumeOnStartup || player.mediaItemCount == 0) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastResumePersistMs < 6_000L) return
+        lastResumePersistMs = now
+        val ids = buildList {
+            for (i in 0 until player.mediaItemCount.coerceAtMost(40)) {
+                add(player.getMediaItemAt(i).mediaId)
+            }
+        }
+        val idx = player.currentMediaItemIndex.coerceAtLeast(0)
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        val ctx = _uiState.value.contextTitle
+        scope.launch(Dispatchers.IO) {
+            settingsStore.saveResumeSnapshot(ids, idx, pos, ctx)
+        }
+    }
+
     private fun attachListener(player: MediaController) {
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _uiState.update { it.copy(isPlaying = isPlaying) }
+                if (!isPlaying) {
+                    persistResumeSnapshotIfNeeded(player, force = true)
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -142,7 +206,29 @@ class PlayerController(
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                // Sleep timer "End of current song" triggers right on auto transition!
+                if (_uiState.value.sleepAtEndOfTrack && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                    player.pause()
+                    player.volume = 1f
+                    _uiState.update { it.copy(sleepAtEndOfTrack = false, sleepTimerRemainingMs = null) }
+                }
+                // Clear A-B loop & restore full volume on track transition
+                _uiState.update { it.copy(loopStartMs = null, loopEndMs = null) }
+                if (player.volume < 0.99f) {
+                    scope.launch {
+                        val fadeMs = (currentSettings.crossfadeSeconds * 350L).coerceIn(0L, 1800L)
+                        if (fadeMs > 0L) {
+                            val steps = 8
+                            for (i in 1..steps) {
+                                player.volume = (i.toFloat() / steps).coerceIn(0.15f, 1f)
+                                delay(fadeMs / steps)
+                            }
+                        }
+                        player.volume = 1f
+                    }
+                }
                 syncFromPlayer(player)
+                persistResumeSnapshotIfNeeded(player, force = true)
                 val track = _uiState.value.currentTrack
                 if (track != null) {
                     scope.launch {
@@ -164,19 +250,19 @@ class PlayerController(
 
             override fun onPlayerError(error: PlaybackException) {
                 val currentId = player.currentMediaItem?.mediaId
-                if (currentId != null && retriedTrackId != currentId) {
+                if (currentId != null && retriedTrackId != currentId && !currentSettings.offlineMode) {
                     retriedTrackId = currentId
                     val track = trackLookup[currentId]
                     streamResolver.invalidate(track?.ytVideoId ?: currentId)
                     player.prepare()
                     player.play()
                 } else {
-                    _uiState.update {
-                        it.copy(
-                            isBuffering = false,
-                            errorMessage = "Could not play audio (${error.errorCodeName}). Tap to retry."
-                        )
+                    val msg = if (currentSettings.offlineMode) {
+                        "Offline Mode is on — only downloaded tracks can play."
+                    } else {
+                        "Could not play audio (${error.errorCodeName}). Tap to retry."
                     }
+                    _uiState.update { it.copy(isBuffering = false, errorMessage = msg) }
                 }
             }
         })
@@ -195,6 +281,44 @@ class PlayerController(
                             PlaybackProgress(positionMs = pos, durationMs = dur)
                         } else prev
                     }
+
+                    val st = _uiState.value
+                    // 1. A-B Loop enforcement
+                    val loopA = st.loopStartMs
+                    val loopB = st.loopEndMs
+                    if (p.isPlaying && loopA != null && loopB != null && loopB > loopA + 500L && pos >= loopB) {
+                        p.seekTo(loopA)
+                    }
+
+                    // 2. Smooth Crossfade volume envelope near end of track
+                    val crossfadeMs = currentSettings.crossfadeSeconds * 1000L
+                    if (p.isPlaying && crossfadeMs > 0L && dur > crossfadeMs + 2000L && p.hasNextMediaItem()) {
+                        val remaining = dur - pos
+                        if (remaining in 1..crossfadeMs) {
+                            val vol = (remaining.toFloat() / crossfadeMs.toFloat()).coerceIn(0.12f, 1f)
+                            p.volume = vol
+                        } else if (st.sleepTimerRemainingMs == null && p.volume < 0.99f && pos > crossfadeMs) {
+                            p.volume = 1f
+                        }
+                    }
+
+                    // 3. Smart pre-buffer next track 18s before end of current song
+                    if (p.isPlaying && currentSettings.prebufferNextTrack && dur > 20_000L && (dur - pos) <= 18_000L) {
+                        val nextIdx = p.nextMediaItemIndex
+                        val nextTrack = st.queue.getOrNull(nextIdx)
+                        if (nextTrack != null && nextTrack.id != lastPrebufferedTrackId) {
+                            lastPrebufferedTrackId = nextTrack.id
+                            prebufferJob?.cancel()
+                            prebufferJob = scope.launch(Dispatchers.IO) {
+                                dataSourceFactory.prebufferTrack(nextTrack)
+                            }
+                        }
+                    }
+
+                    if (p.isPlaying) {
+                        persistResumeSnapshotIfNeeded(p, force = false)
+                    }
+
                     delay(if (p.isPlaying) 180L else 600L)
                 } else {
                     delay(500L)
@@ -251,11 +375,15 @@ class PlayerController(
             val mediaItems = distinctQueue.map(::trackToMediaItem)
 
             retriedTrackId = null
+            lastPrebufferedTrackId = null
+            player.volume = 1f
             _uiState.update {
                 it.copy(
                     contextTitle = contextTitle,
                     errorMessage = null,
-                    isBuffering = true
+                    isBuffering = true,
+                    loopStartMs = null,
+                    loopEndMs = null
                 )
             }
 
@@ -265,6 +393,7 @@ class PlayerController(
             player.play()
 
             syncFromPlayer(player)
+            persistResumeSnapshotIfNeeded(player, force = true)
             repository.recordTrackPlayed(track)
             ensureTrackArtwork(track)
             maybeTopUpRadioQueue(player, track)
@@ -326,6 +455,22 @@ class PlayerController(
         }
     }
 
+    fun playNextAll(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        scope.launch {
+            val player = ensureController() ?: return@launch
+            tracks.forEach { trackLookup[it.id] = it }
+            dataSourceFactory.registerTracks(tracks)
+            if (player.mediaItemCount == 0) {
+                playQueue(tracks, 0, "Up Next")
+                return@launch
+            }
+            val insertAt = (player.currentMediaItemIndex + 1).coerceAtMost(player.mediaItemCount)
+            player.addMediaItems(insertAt, tracks.map(::trackToMediaItem))
+            syncFromPlayer(player)
+        }
+    }
+
     fun addToQueue(track: Track) {
         scope.launch {
             val player = ensureController() ?: return@launch
@@ -345,6 +490,34 @@ class PlayerController(
         if (index !in 0 until player.mediaItemCount) return
         if (index == player.currentMediaItemIndex && player.mediaItemCount == 1) return
         player.removeMediaItem(index)
+        syncFromPlayer(player)
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int) {
+        val player = controller ?: return
+        if (fromIndex !in 0 until player.mediaItemCount || toIndex !in 0 until player.mediaItemCount) return
+        if (fromIndex == toIndex) return
+        player.moveMediaItem(fromIndex, toIndex)
+        syncFromPlayer(player)
+    }
+
+    fun clearUpNext() {
+        val player = controller ?: return
+        val cur = player.currentMediaItemIndex
+        if (cur + 1 < player.mediaItemCount) {
+            player.removeMediaItems(cur + 1, player.mediaItemCount)
+            syncFromPlayer(player)
+        }
+    }
+
+    fun shuffleUpNext() {
+        val player = controller ?: return
+        val cur = player.currentMediaItemIndex
+        val start = cur + 1
+        if (start >= player.mediaItemCount - 1) return
+        val items = (start until player.mediaItemCount).map { player.getMediaItemAt(it) }.shuffled()
+        player.removeMediaItems(start, player.mediaItemCount)
+        player.addMediaItems(start, items)
         syncFromPlayer(player)
     }
 
@@ -385,6 +558,18 @@ class PlayerController(
         player.seekTo(clamped)
         _playbackProgress.update { it.copy(positionMs = clamped) }
         _uiState.update { it.copy(positionMs = clamped) }
+    }
+
+    fun seekByStep(forward: Boolean) {
+        val player = controller ?: return
+        val stepMs = currentSettings.seekStepSeconds.coerceIn(5, 30) * 1000L
+        val dur = player.duration.takeIf { it > 0L } ?: _uiState.value.durationMs
+        val target = if (forward) {
+            (player.currentPosition + stepMs).coerceAtMost(dur.coerceAtLeast(0L))
+        } else {
+            (player.currentPosition - stepMs).coerceAtLeast(0L)
+        }
+        seekTo(target)
     }
 
     fun skipNext() {
@@ -429,27 +614,70 @@ class PlayerController(
 
     fun setPlaybackSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.5f, 2.0f)
-        controller?.setPlaybackParameters(PlaybackParameters(clamped))
+        controller?.setPlaybackParameters(PlaybackParameters(clamped, currentSettings.playbackPitch))
         scope.launch { settingsStore.setPlaybackSpeed(clamped) }
+    }
+
+    fun setPlaybackPitch(pitch: Float) {
+        val clamped = pitch.coerceIn(0.5f, 1.5f)
+        controller?.setPlaybackParameters(PlaybackParameters(currentSettings.playbackSpeed, clamped))
+        scope.launch { settingsStore.update { it.copy(playbackPitch = clamped) } }
+    }
+
+    // --- A-B Loop Controls ---
+
+    fun toggleABLoopPoint() {
+        val pos = controller?.currentPosition?.coerceAtLeast(0L) ?: return
+        val st = _uiState.value
+        when {
+            st.loopStartMs == null -> _uiState.update { it.copy(loopStartMs = pos, loopEndMs = null) }
+            st.loopEndMs == null -> {
+                if (pos > st.loopStartMs + 500L) {
+                    _uiState.update { it.copy(loopEndMs = pos) }
+                    controller?.seekTo(st.loopStartMs)
+                } else {
+                    _uiState.update { it.copy(loopStartMs = pos, loopEndMs = null) }
+                }
+            }
+            else -> _uiState.update { it.copy(loopStartMs = null, loopEndMs = null) }
+        }
+    }
+
+    fun clearABLoop() {
+        _uiState.update { it.copy(loopStartMs = null, loopEndMs = null) }
+    }
+
+    // --- Sleep Timer Pro (Minutes + End of Current Song + Fade Out) ---
+
+    fun startSleepTimerEndOfTrack() {
+        sleepTimerJob?.cancel()
+        controller?.volume = 1f
+        _uiState.update { it.copy(sleepTimerRemainingMs = null, sleepAtEndOfTrack = true) }
     }
 
     fun startSleepTimer(minutes: Int) {
         sleepTimerJob?.cancel()
+        controller?.volume = 1f
         if (minutes <= 0) {
-            _uiState.update { it.copy(sleepTimerRemainingMs = null) }
+            _uiState.update { it.copy(sleepTimerRemainingMs = null, sleepAtEndOfTrack = false) }
             return
         }
+        _uiState.update { it.copy(sleepAtEndOfTrack = false) }
         val endTime = System.currentTimeMillis() + minutes * 60_000L
         sleepTimerJob = scope.launch {
             while (isActive) {
                 val remaining = endTime - System.currentTimeMillis()
                 if (remaining <= 0L) {
                     controller?.pause()
+                    controller?.volume = 1f
                     _uiState.update { it.copy(sleepTimerRemainingMs = null) }
                     break
                 }
+                if (currentSettings.sleepTimerFadeOut && remaining <= 15_000L) {
+                    controller?.volume = (remaining.toFloat() / 15_000f).coerceIn(0.05f, 1f)
+                }
                 _uiState.update { it.copy(sleepTimerRemainingMs = remaining) }
-                delay(1000L)
+                delay(500L)
             }
         }
     }
@@ -465,7 +693,7 @@ class PlayerController(
         radioJob?.cancel()
         radioJob = scope.launch {
             val settings = settingsStore.getCurrent()
-            if (!settings.autoplayRadio && !forceFetch) return@launch
+            if (settings.offlineMode || (!settings.autoplayRadio && !forceFetch)) return@launch
 
             val radioTracks = repository.fetchRadioTracks(seedTrack)
             if (radioTracks.isEmpty()) return@launch
@@ -493,7 +721,7 @@ class PlayerController(
     }
 
     private fun extractPalette(imageUrl: String) {
-        if (!dynamicColorsEnabled || imageUrl.isBlank()) {
+        if (!currentSettings.dynamicArtworkColors || imageUrl.isBlank()) {
             _uiState.update {
                 it.copy(
                     dominantColor = 0xFF282828.toInt(),
@@ -566,6 +794,7 @@ class PlayerController(
             val mc = MediaController.Builder(context, token).buildAsync().await()
             controller = mc
             attachListener(mc)
+            mc.setPlaybackParameters(PlaybackParameters(currentSettings.playbackSpeed, currentSettings.playbackPitch))
             startPositionTicker()
             mc
         } catch (_: Exception) {

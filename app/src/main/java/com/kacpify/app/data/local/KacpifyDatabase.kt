@@ -15,9 +15,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PlaylistTrackCrossRef::class,
         SavedCollectionEntity::class,
         SearchHistoryEntity::class,
-        PendingSpotifyLikeEntity::class
+        PendingSpotifyLikeEntity::class,
+        PendingSpotifyMutationEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class KacpifyDatabase : RoomDatabase() {
@@ -47,6 +48,23 @@ abstract class KacpifyDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `pending_spotify_mutations` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `actionType` TEXT NOT NULL,
+                        `targetId` TEXT NOT NULL,
+                        `payloadJson` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `retryCount` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): KacpifyDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -54,7 +72,7 @@ abstract class KacpifyDatabase : RoomDatabase() {
                     KacpifyDatabase::class.java,
                     "kacpify.db"
                 )
-                    .addMigrations(MIGRATION_2_3)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { instance = it }

@@ -568,25 +568,70 @@ class SpotifyApiClient(
     suspend fun createPlaylistFallback(name: String, description: String = ""): String? = withContext(Dispatchers.IO) {
         if (isApiV1InCooldown()) return@withContext null
         val session = sessionStore.getCurrent()
-        if (session.accessToken.isBlank() || session.userId.isBlank()) return@withContext null
+        if (session.accessToken.isBlank()) return@withContext null
         val body = JsonObject().apply {
             addProperty("name", name.trim())
-            addProperty("description", description.trim())
+            if (description.isNotBlank()) addProperty("description", description.trim())
             addProperty("public", false)
         }
-        val reqBuilder = Request.Builder()
-            .url("$API_BASE/users/${session.userId}/playlists")
-            .header("Authorization", "Bearer ${session.accessToken}")
-            .header("User-Agent", WEB_PLAYER_UA)
-            .header("Content-Type", "application/json")
-        if (session.clientToken.isNotBlank()) reqBuilder.header("client-token", session.clientToken)
-        runCatching {
-            httpClient.newCall(reqBuilder.post(body.toString().toRequestBody(null)).build()).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching null
-                JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject.str("id")
+        val cleanUserId = session.userId.removePrefix("spotify:user:").trim()
+        val candidateUrls = buildList {
+            add("$API_BASE/me/playlists")
+            if (cleanUserId.isNotBlank() && cleanUserId != "spotify_user") {
+                add("$API_BASE/users/${java.net.URLEncoder.encode(cleanUserId, "UTF-8")}/playlists")
             }
-        }.getOrNull()
+        }
+        for (url in candidateUrls) {
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .header("User-Agent", WEB_PLAYER_UA)
+                .header("Origin", "https://open.spotify.com")
+                .header("Referer", "https://open.spotify.com/")
+                .header("App-Platform", "WebPlayer")
+                .header("Content-Type", "application/json")
+            if (session.clientToken.isNotBlank()) reqBuilder.header("client-token", session.clientToken)
+            val createdId = runCatching {
+                httpClient.newCall(reqBuilder.post(body.toString().toRequestBody(null)).build()).execute().use { resp ->
+                    if (resp.code == 401) {
+                        _tokenRefreshNeeded.tryEmit(Unit)
+                        return@runCatching null
+                    }
+                    if (!resp.isSuccessful) return@runCatching null
+                    JsonParser.parseString(resp.body?.string().orEmpty()).asJsonObject.str("id")
+                }
+            }.getOrNull()
+            if (!createdId.isNullOrBlank()) return@withContext createdId
+        }
+        null
     }
+
+    suspend fun unfollowPlaylistFallback(spotifyPlaylistId: String): SpotifyWriteResult =
+        withContext(Dispatchers.IO) {
+            val libRes = setUriInLibraryResult("spotify:playlist:$spotifyPlaylistId", saved = false)
+            if (libRes == SpotifyWriteResult.SUCCESS || libRes == SpotifyWriteResult.UNAUTHORIZED) return@withContext libRes
+            if (isApiV1InCooldown()) return@withContext SpotifyWriteResult.RATE_LIMITED
+            val session = sessionStore.getCurrent()
+            if (session.accessToken.isBlank()) return@withContext SpotifyWriteResult.UNAUTHORIZED
+            val reqBuilder = Request.Builder()
+                .url("$API_BASE/playlists/$spotifyPlaylistId/followers")
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .header("User-Agent", WEB_PLAYER_UA)
+                .header("Origin", "https://open.spotify.com")
+                .header("Referer", "https://open.spotify.com/")
+                .header("App-Platform", "WebPlayer")
+            if (session.clientToken.isNotBlank()) reqBuilder.header("client-token", session.clientToken)
+            runCatching {
+                httpClient.newCall(reqBuilder.delete().build()).execute().use { resp ->
+                    when {
+                        resp.isSuccessful -> SpotifyWriteResult.SUCCESS
+                        resp.code == 401 -> SpotifyWriteResult.UNAUTHORIZED
+                        resp.code == 429 -> SpotifyWriteResult.RATE_LIMITED
+                        else -> SpotifyWriteResult.FAILED
+                    }
+                }
+            }.getOrDefault(SpotifyWriteResult.FAILED)
+        }
 
     suspend fun addTracksToPlaylistFallback(spotifyPlaylistId: String, trackUris: List<String>): SpotifyWriteResult =
         withContext(Dispatchers.IO) {
