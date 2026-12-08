@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#050608" />
+  <meta name="description" content="Kacpify — Minimal dark Android music client with real-time two-way Spotify sync, autofocus lyrics, and zero-lag performance." />
+  <title>Kacpify — Music, distilled.</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <header class="nav-shell">
+    <nav class="nav-inner" aria-label="Primary">
+      <a href="#" class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>Kacpify</span>
+      </a>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#release">Release</a>
+        <a href="https://github.com/Kacpify/kacpify" target="_blank" rel="noopener noreferrer" class="nav-github">GitHub</a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="hero-copy">
+        <div class="eyebrow reveal" style="--delay: 0ms">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span id="version-pill">Android 8.0+ • Latest Release</span>
+        </div>
+
+        <h1 class="hero-title reveal" style="--delay: 80ms">
+          Your Spotify library.<br />
+          <span class="muted">Zero lag. Pure dark glass.</span>
+        </h1>
+
+        <p class="hero-sub reveal" style="--delay: 150ms">
+          A native Jetpack Compose music player with real-time two-way Spotify sync,
+          autofocus synced lyrics, in-app updates, and an adaptive engine tuned to stay
+          smooth even on a 2020 budget phone.
+        </p>
+
+        <div class="hero-actions reveal" style="--delay: 220ms">
+          <a id="download-btn" href="https://github.com/Kacpify/kacpify/releases/latest" class="btn-primary glass-reactive">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v12" />
+              <path d="m7 10 5 5 5-5" />
+              <path d="M5 20h14" />
+            </svg>
+            <span id="download-label">Download APK</span>
+            <span id="download-meta" class="btn-meta">Latest</span>
+          </a>
+          <a href="https://github.com/Kacpify/kacpify" target="_blank" rel="noopener noreferrer" class="btn-ghost glass-reactive">
+            View Source
+          </a>
+        </div>
+      </div>
+
+      <!-- Interactive Minimal Device Preview -->
+      <div class="hero-stage reveal" style="--delay: 180ms">
+        <div class="phone-frame glass-reactive" id="phone-preview">
+          <div class="phone-notch" aria-hidden="true"></div>
+          <div class="phone-aura" aria-hidden="true"></div>
+
+          <div class="phone-top">
+            <span class="phone-context">PLAYING FROM LIKED SONGS</span>
+            <span class="sync-chip" id="sync-chip">
+              <span class="sync-dot"></span>
+              <span id="sync-chip-text">Spotify Synced</span>
+            </span>
+          </div>
+
+          <div class="album-square">
+            <div class="album-art-inner">
+              <div class="album-ring"></div>
+              <span class="album-mono">K</span>
+            </div>
+          </div>
+
+          <div class="track-row-preview">
+            <div>
+              <div class="track-title">Midnight City</div>
+              <div class="track-artist">M83 • Hurry Up, We're Dreaming</div>
+            </div>
+            <button type="button" class="heart-btn liked" id="demo-like-btn" aria-label="Toggle Spotify synced like">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/>
+              </svg>
+            </button>
+          </div>
+
+          <div class="scrubber">
+            <div class="scrubber-track">
+              <div class="scrubber-fill" id="demo-progress"></div>
+            </div>
+            <div class="scrubber-times">
+              <span id="demo-elapsed">1:14</span>
+              <span class="codec-pill">OPUS 160K</span>
+              <span>-2:49</span>
+            </div>
+          </div>
+
+          <!-- Autofocus Synced Lyrics Mini Card -->
+          <div class="lyrics-preview" aria-live="off">
+            <div class="lyrics-label">AUTOFOCUS LYRICS</div>
+            <div class="lyrics-viewport">
+              <div class="lyrics-track" id="demo-lyrics-track">
+                <p class="lyric-line">Waiting in a car</p>
+                <p class="lyric-line active">Waiting for a ride in the dark</p>
+                <p class="lyric-line">The night city grows</p>
+                <p class="lyric-line">Look and see her eyes, they glow</p>
+                <p class="lyric-line">Waiting in a car</p>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="stage-caption">Tap the heart to preview real-time Spotify ↔ Kacpify sync.</p>
+      </div>
+    </section>
+
+    <!-- Core Capabilities -->
+    <section class="section" id="features">
+      <div class="section-head reveal">
+        <span class="section-kicker">Architecture</span>
+        <h2>Built for speed, synced for real.</h2>
+      </div>
+
+      <div class="grid-4">
+        <article class="card glass-reactive reveal" style="--delay: 40ms">
+          <div class="card-index">01</div>
+          <h3>Two-Way Spotify Sync</h3>
+          <p>
+            Like or unlike any track in Kacpify — even songs discovered through Search or Radio — and your real Spotify library updates immediately. Changes made inside Spotify mirror back automatically on resume.
+          </p>
+        </article>
+
+        <article class="card glass-reactive reveal" style="--delay: 110ms">
+          <div class="card-index">02</div>
+          <h3>2020-Hardware Smooth</h3>
+          <p>
+            Auto-detects RAM, CPU, and Android version. Disables heavy offscreen layers on Android 8–12, pre-blurs artwork once in 48×48 software passes, and decodes RGB_565 thumbnails to cut bitmap RAM in half.
+          </p>
+        </article>
+
+        <article class="card glass-reactive reveal" style="--delay: 180ms">
+          <div class="card-index">03</div>
+          <h3>Autofocus Lyrics</h3>
+          <p>
+            Time-coded LRCLIB lyrics lock cleanly to the upper-center reading band and glide line-to-line with zero 4Hz list recompositions. Tap any line to jump straight to that beat.
+          </p>
+        </article>
+
+        <article class="card glass-reactive reveal" style="--delay: 250ms">
+          <div class="card-index">04</div>
+          <h3>In-App Auto-Updater</h3>
+          <p>
+            Checks GitHub Releases automatically, streams the signed APK with live progress, and hands off straight to Android's package installer — no browser tabs required.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Live Release Section -->
+    <section class="section" id="release">
+      <div class="release-panel glass-reactive reveal">
+        <div class="release-meta">
+          <span class="section-kicker">Latest Release</span>
+          <h2 id="release-title">Kacpify for Android</h2>
+          <p id="release-date" class="release-sub">Fetched live from GitHub Releases</p>
+        </div>
+
+        <div class="release-notes" id="release-notes">
+          <p>Checking GitHub Releases for the newest build and changelog...</p>
+        </div>
+
+        <div class="release-footer">
+          <div class="install-steps">
+            <span><strong>1.</strong> Download APK</span>
+            <span><strong>2.</strong> Open &amp; allow installs</span>
+            <span><strong>3.</strong> Sign in to Spotify</span>
+          </div>
+          <a id="release-download-btn" href="https://github.com/Kacpify/kacpify/releases/latest" class="btn-primary compact">
+            Download Latest APK
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>Kacpify — Android 8.0+ (API 26+)</span>
+      <div class="footer-links">
+        <a href="https://github.com/Kacpify/kacpify" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/Kacpify/kacpify/releases" target="_blank" rel="noopener noreferrer">All Releases</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
