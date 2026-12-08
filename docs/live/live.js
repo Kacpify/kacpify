@@ -3,6 +3,7 @@
   const DEFAULT_API_KEY = "AIzaSyDwaaUvNxdapp_oJUmCn2xP-8sPlkaqXfs";
   const STORAGE_KEY = "kacpify_live_owner_cfg_v3";
   const SESSION_KEY = "kacpify_live_owner_session_v3";
+  const YT_CACHE_KEY = "kacpify_yt_match_cache_v1";
   const LIVE_WINDOW_MS = 120_000;
   const RECENT_WINDOW_MS = 15 * 60_000;
 
@@ -58,15 +59,39 @@
   const profileSpotifyLink = document.getElementById("profile-spotify-link");
   const profileDetailRoot = document.getElementById("profile-detail-root");
 
+  // Web YT Music Player DOM
+  const webPlayerEl = document.getElementById("web-player");
+  const ytPipShell = document.getElementById("yt-pip-shell");
+  const ytPipHide = document.getElementById("yt-pip-hide");
+  const wpProgressRail = document.getElementById("wp-progress-rail");
+  const wpProgressFill = document.getElementById("wp-progress-fill");
+  const wpArt = document.getElementById("wp-art");
+  const wpArtFallback = document.getElementById("wp-art-fallback");
+  const wpTitle = document.getElementById("wp-title");
+  const wpArtist = document.getElementById("wp-artist");
+  const wpBadge = document.getElementById("wp-badge");
+  const wpPrev = document.getElementById("wp-prev");
+  const wpToggle = document.getElementById("wp-toggle");
+  const wpNext = document.getElementById("wp-next");
+  const wpIconPlay = document.getElementById("wp-icon-play");
+  const wpIconPause = document.getElementById("wp-icon-pause");
+  const wpSpinner = document.getElementById("wp-spinner");
+  const wpTime = document.getElementById("wp-time");
+  const wpVolume = document.getElementById("wp-volume");
+  const wpPipBtn = document.getElementById("wp-pip-btn");
+  const wpYtmLink = document.getElementById("wp-ytm-link");
+  const wpClose = document.getElementById("wp-close");
+  const fallbackAudio = document.getElementById("fallback-audio");
+
   // State
   let authMode = "email";
   let session = null;
   let listenersMap = {};
-  let activeView = "live"; // live | profiles | leaderboards | detail
+  let activeView = "live";
   let previousListView = "live";
   let currentFilter = "all";
   let selectedUid = null;
-  let profileSubTab = "overview"; // overview | replayed | artists | playlists | liked | history | library
+  let profileSubTab = "overview";
   let selectedPlaylistIndex = 0;
   let innerSearchQuery = "";
 
@@ -75,7 +100,440 @@
   let tickTimer = 0;
   let tokenRefreshTimer = 0;
 
-  // Helpers
+  // ==================== YT MUSIC WEB MINI-PLAYER ENGINE ====================
+  const ytPlayerState = {
+    queue: [],
+    index: -1,
+    activeKey: "",
+    mode: "idle", // idle | loading | yt | preview | error
+    isPlaying: false,
+    pipOpen: false,
+    ytReady: false,
+    ytInstance: null,
+    pendingVideo: null,
+    invidiousHosts: ["https://yt.chocolatemoo53.com"],
+    hostsFetchedAt: 0,
+    matchCache: {}
+  };
+
+  try {
+    ytPlayerState.matchCache = JSON.parse(localStorage.getItem(YT_CACHE_KEY) || "{}");
+  } catch (_) {
+    ytPlayerState.matchCache = {};
+  }
+
+  function saveMatchCache() {
+    try {
+      const keys = Object.keys(ytPlayerState.matchCache);
+      if (keys.length > 250) {
+        keys.slice(0, keys.length - 200).forEach((k) => delete ytPlayerState.matchCache[k]);
+      }
+      localStorage.setItem(YT_CACHE_KEY, JSON.stringify(ytPlayerState.matchCache));
+    } catch (_) {}
+  }
+
+  function trackMatchKey(track) {
+    return `${(track.title || "").trim().toLowerCase()}|${(track.artist || "").trim().toLowerCase()}`;
+  }
+
+  function initYouTubePlayerIfReady() {
+    if (ytPlayerState.ytInstance || !window.YT || !window.YT.Player) return;
+    ytPlayerState.ytInstance = new window.YT.Player("yt-player-mount", {
+      height: "158",
+      width: "280",
+      playerVars: {
+        autoplay: 1,
+        controls: 1,
+        modestbranding: 1,
+        rel: 0,
+        playsinline: 1,
+        origin: window.location.origin
+      },
+      events: {
+        onReady: () => {
+          ytPlayerState.ytReady = true;
+          try {
+            ytPlayerState.ytInstance.setVolume(Number(wpVolume ? wpVolume.value : 85));
+          } catch (_) {}
+          if (ytPlayerState.pendingVideo) {
+            const p = ytPlayerState.pendingVideo;
+            ytPlayerState.pendingVideo = null;
+            ytPlayerState.ytInstance.loadVideoById({
+              videoId: p.videoId,
+              startSeconds: p.startSeconds || 0
+            });
+          }
+        },
+        onStateChange: (ev) => {
+          if (!window.YT || !window.YT.PlayerState) return;
+          const st = ev.data;
+          if (st === window.YT.PlayerState.PLAYING) {
+            ytPlayerState.mode = "yt";
+            ytPlayerState.isPlaying = true;
+            updateWebPlayerUI();
+          } else if (st === window.YT.PlayerState.PAUSED) {
+            ytPlayerState.isPlaying = false;
+            updateWebPlayerUI();
+          } else if (st === window.YT.PlayerState.ENDED) {
+            ytPlayerState.isPlaying = false;
+            if (ytPlayerState.index + 1 < ytPlayerState.queue.length) {
+              playQueueIndex(ytPlayerState.index + 1, 0);
+            } else {
+              updateWebPlayerUI();
+            }
+          }
+        },
+        onError: () => {
+          // If YouTube blocks embed for this video, seamlessly fall back to iTunes studio preview
+          const cur = ytPlayerState.queue[ytPlayerState.index];
+          if (cur) startPreviewFallback(cur);
+        }
+      }
+    });
+  }
+
+  window.onYouTubeIframeAPIReady = () => {
+    initYouTubePlayerIfReady();
+  };
+  if (window.YT && window.YT.Player) initYouTubePlayerIfReady();
+
+  async function refreshInvidiousHosts() {
+    if (Date.now() - ytPlayerState.hostsFetchedAt < 10 * 60_000) return ytPlayerState.invidiousHosts;
+    ytPlayerState.hostsFetchedAt = Date.now();
+    try {
+      const res = await fetch("https://api.invidious.io/instances.json?sort_by=health");
+      if (res.ok) {
+        const list = await res.json();
+        const found = list
+          .filter((item) => Array.isArray(item) && item[1] && item[1].api && item[1].type === "https" && item[1].uri)
+          .map((item) => item[1].uri.replace(/\/+$/, ""));
+        if (found.length > 0) {
+          ytPlayerState.invidiousHosts = Array.from(new Set([...found, "https://yt.chocolatemoo53.com"]));
+        }
+      }
+    } catch (_) {}
+    return ytPlayerState.invidiousHosts;
+  }
+
+  function scoreYouTubeCandidate(item, track) {
+    const title = (item.title || "").toLowerCase();
+    const author = (item.author || "").toLowerCase();
+    const tName = (track.title || "").toLowerCase();
+    const aName = (track.artist || "").split(",")[0].trim().toLowerCase();
+    let score = 0;
+
+    if (author.includes("- topic")) score += 40;
+    if (aName && (author.includes(aName) || title.includes(aName))) score += 28;
+    if (tName && title.includes(tName)) score += 30;
+    if (title.includes("official audio") || title.includes("audio")) score += 16;
+    if (title.includes("official video")) score += 6;
+
+    const badWords = ["slowed", "reverb", "nightcore", "karaoke", "instrumental", "8d", "1 hour", "reaction", "cover", "sped up", "remix"];
+    badWords.forEach((w) => {
+      if (title.includes(w) && !tName.includes(w)) score -= 45;
+    });
+
+    const durMs = Number(track.durationMs || 0);
+    const candMs = Number(item.lengthSeconds || 0) * 1000;
+    if (durMs > 0 && candMs > 0) {
+      const diffSec = Math.abs(durMs - candMs) / 1000;
+      if (diffSec < 6) score += 25;
+      else if (diffSec < 15) score += 12;
+      else if (diffSec > 60) score -= 25;
+    }
+    return score;
+  }
+
+  async function resolveYouTubeVideoId(track) {
+    // 1. Direct ytVideoId or 11-char YT track id
+    if (track.ytVideoId && /^[A-Za-z0-9_-]{11}$/.test(track.ytVideoId)) return track.ytVideoId;
+    if (track.id && /^[A-Za-z0-9_-]{11}$/.test(track.id)) return track.id;
+
+    // 2. Local cache
+    const key = trackMatchKey(track);
+    if (ytPlayerState.matchCache[key]) return ytPlayerState.matchCache[key];
+
+    // 3. Dynamic Invidious YT Music search (CORS-enabled)
+    const hosts = await refreshInvidiousHosts();
+    const q = `${track.title || ""} ${(track.artist || "").split(",")[0] || ""} official audio`.trim();
+
+    for (const host of hosts.slice(0, 4)) {
+      try {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 5000);
+        const res = await fetch(`${host}/api/v1/search?q=${encodeURIComponent(q)}&type=video`, { signal: ctrl.signal });
+        clearTimeout(tid);
+        if (!res.ok) continue;
+        const items = await res.json();
+        if (!Array.isArray(items) || items.length === 0) continue;
+        const ranked = items
+          .filter((it) => it && it.videoId && /^[A-Za-z0-9_-]{11}$/.test(it.videoId))
+          .sort((a, b) => scoreYouTubeCandidate(b, track) - scoreYouTubeCandidate(a, track));
+        if (ranked.length > 0) {
+          ytPlayerState.matchCache[key] = ranked[0].videoId;
+          saveMatchCache();
+          return ranked[0].videoId;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  async function startPreviewFallback(track) {
+    try {
+      const q = `${track.title || ""} ${(track.artist || "").split(",")[0] || ""}`.trim();
+      const res = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&limit=3`);
+      if (res.ok) {
+        const data = await res.json();
+        const hit = (data.results || []).find((r) => r && r.previewUrl);
+        if (hit && hit.previewUrl) {
+          ytPlayerState.mode = "preview";
+          fallbackAudio.src = hit.previewUrl;
+          fallbackAudio.volume = Number(wpVolume ? wpVolume.value : 85) / 100;
+          await fallbackAudio.play();
+          ytPlayerState.isPlaying = true;
+          updateWebPlayerUI();
+          return true;
+        }
+      }
+    } catch (_) {}
+    ytPlayerState.mode = "error";
+    ytPlayerState.isPlaying = false;
+    updateWebPlayerUI();
+    return false;
+  }
+
+  function stopAllAudioEngines() {
+    try { fallbackAudio.pause(); fallbackAudio.removeAttribute("src"); } catch (_) {}
+    try {
+      if (ytPlayerState.ytInstance && ytPlayerState.ytReady) ytPlayerState.ytInstance.pauseVideo();
+    } catch (_) {}
+  }
+
+  async function playTracksInWebPlayer(tracks, startIndex = 0, startSeconds = 0) {
+    if (!Array.isArray(tracks) || tracks.length === 0) return;
+    ytPlayerState.queue = tracks.filter((t) => t && t.title);
+    if (ytPlayerState.queue.length === 0) return;
+    const idx = Math.max(0, Math.min(startIndex, ytPlayerState.queue.length - 1));
+    await playQueueIndex(idx, startSeconds);
+  }
+
+  async function playQueueIndex(idx, startSeconds = 0) {
+    const track = ytPlayerState.queue[idx];
+    if (!track) return;
+
+    ytPlayerState.index = idx;
+    ytPlayerState.activeKey = trackMatchKey(track);
+    ytPlayerState.mode = "loading";
+    ytPlayerState.isPlaying = false;
+
+    stopAllAudioEngines();
+    document.body.classList.add("has-player");
+    webPlayerEl.classList.remove("hidden");
+    updateWebPlayerUI();
+    highlightActiveTrackRows();
+
+    const searchUrl = `https://music.youtube.com/search?q=${encodeURIComponent(`${track.title} ${track.artist || ""}`.trim())}`;
+    if (wpYtmLink) wpYtmLink.href = searchUrl;
+
+    initYouTubePlayerIfReady();
+
+    const videoId = await resolveYouTubeVideoId(track);
+    // Ensure user didn't already switch songs while resolving
+    if (ytPlayerState.index !== idx) return;
+
+    if (videoId) {
+      if (wpYtmLink) wpYtmLink.href = `https://music.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+      ytPlayerState.mode = "yt";
+      if (ytPlayerState.ytInstance && ytPlayerState.ytReady) {
+        ytPlayerState.ytInstance.loadVideoById({ videoId, startSeconds: Math.max(0, Math.floor(startSeconds)) });
+        ytPlayerState.isPlaying = true;
+      } else {
+        ytPlayerState.pendingVideo = { videoId, startSeconds: Math.max(0, Math.floor(startSeconds)) };
+      }
+      updateWebPlayerUI();
+    } else {
+      await startPreviewFallback(track);
+    }
+  }
+
+  function updateWebPlayerUI() {
+    const track = ytPlayerState.queue[ytPlayerState.index];
+    if (!track) return;
+
+    wpTitle.textContent = track.title || "Unknown";
+    wpArtist.textContent = [track.artist, track.album].filter(Boolean).join(" • ") || "YT Music";
+
+    const safeArt = safeHttpUrl(track.thumbnailUrl);
+    if (safeArt) {
+      wpArt.src = safeArt;
+      wpArt.classList.remove("hidden");
+      wpArtFallback.classList.add("hidden");
+    } else {
+      wpArt.classList.add("hidden");
+      wpArtFallback.classList.remove("hidden");
+    }
+
+    if (ytPlayerState.mode === "loading") {
+      wpBadge.textContent = "MATCHING...";
+    } else if (ytPlayerState.mode === "yt") {
+      wpBadge.textContent = "YT MUSIC";
+    } else if (ytPlayerState.mode === "preview") {
+      wpBadge.textContent = "30S PREVIEW";
+    } else if (ytPlayerState.mode === "error") {
+      wpBadge.textContent = "OPEN YT ↗";
+    }
+
+    const loading = ytPlayerState.mode === "loading";
+    wpSpinner.classList.toggle("hidden", !loading);
+    wpIconPlay.classList.toggle("hidden", loading || ytPlayerState.isPlaying);
+    wpIconPause.classList.toggle("hidden", loading || !ytPlayerState.isPlaying);
+
+    if (wpPipBtn) wpPipBtn.classList.toggle("active", ytPlayerState.pipOpen);
+    if (ytPipShell) {
+      ytPipShell.classList.toggle("visible", ytPlayerState.pipOpen && ytPlayerState.mode === "yt");
+      ytPipShell.setAttribute("aria-hidden", ytPlayerState.pipOpen ? "false" : "true");
+    }
+  }
+
+  function tickWebPlayerProgress() {
+    if (ytPlayerState.mode === "yt" && ytPlayerState.ytInstance && ytPlayerState.ytReady) {
+      try {
+        const cur = ytPlayerState.ytInstance.getCurrentTime() || 0;
+        const dur = ytPlayerState.ytInstance.getDuration() || 0;
+        if (dur > 0) {
+          wpProgressFill.style.width = `${Math.max(0, Math.min(100, (cur / dur) * 100)).toFixed(1)}%`;
+          wpTime.textContent = `${fmtTime(cur * 1000)} / ${fmtTime(dur * 1000)}`;
+        }
+      } catch (_) {}
+    } else if (ytPlayerState.mode === "preview" && fallbackAudio.duration > 0) {
+      const cur = fallbackAudio.currentTime || 0;
+      const dur = fallbackAudio.duration || 30;
+      wpProgressFill.style.width = `${Math.max(0, Math.min(100, (cur / dur) * 100)).toFixed(1)}%`;
+      wpTime.textContent = `${fmtTime(cur * 1000)} / ${fmtTime(dur * 1000)}`;
+    }
+  }
+
+  function highlightActiveTrackRows() {
+    document.querySelectorAll("[data-track-key]").forEach((el) => {
+      const active = el.getAttribute("data-track-key") === ytPlayerState.activeKey;
+      el.classList.toggle("active-track", active);
+      const btn = el.querySelector(".row-play-btn");
+      if (btn) btn.classList.toggle("active", active);
+    });
+  }
+
+  if (fallbackAudio) {
+    fallbackAudio.addEventListener("ended", () => {
+      ytPlayerState.isPlaying = false;
+      if (ytPlayerState.index + 1 < ytPlayerState.queue.length) {
+        playQueueIndex(ytPlayerState.index + 1, 0);
+      } else {
+        updateWebPlayerUI();
+      }
+    });
+  }
+
+  if (wpToggle) {
+    wpToggle.addEventListener("click", () => {
+      if (ytPlayerState.mode === "yt" && ytPlayerState.ytInstance && ytPlayerState.ytReady) {
+        if (ytPlayerState.isPlaying) ytPlayerState.ytInstance.pauseVideo();
+        else ytPlayerState.ytInstance.playVideo();
+      } else if (ytPlayerState.mode === "preview") {
+        if (fallbackAudio.paused) {
+          fallbackAudio.play().catch(() => {});
+          ytPlayerState.isPlaying = true;
+        } else {
+          fallbackAudio.pause();
+          ytPlayerState.isPlaying = false;
+        }
+        updateWebPlayerUI();
+      }
+    });
+  }
+
+  if (wpPrev) {
+    wpPrev.addEventListener("click", () => {
+      if (ytPlayerState.index > 0) playQueueIndex(ytPlayerState.index - 1, 0);
+    });
+  }
+
+  if (wpNext) {
+    wpNext.addEventListener("click", () => {
+      if (ytPlayerState.index + 1 < ytPlayerState.queue.length) playQueueIndex(ytPlayerState.index + 1, 0);
+    });
+  }
+
+  if (wpProgressRail) {
+    wpProgressRail.addEventListener("click", (e) => {
+      const rect = wpProgressRail.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      if (ytPlayerState.mode === "yt" && ytPlayerState.ytInstance && ytPlayerState.ytReady) {
+        const dur = ytPlayerState.ytInstance.getDuration() || 0;
+        if (dur > 0) ytPlayerState.ytInstance.seekTo(dur * frac, true);
+      } else if (ytPlayerState.mode === "preview" && fallbackAudio.duration > 0) {
+        fallbackAudio.currentTime = fallbackAudio.duration * frac;
+      }
+    });
+  }
+
+  if (wpVolume) {
+    wpVolume.addEventListener("input", () => {
+      const v = Number(wpVolume.value);
+      fallbackAudio.volume = v / 100;
+      try {
+        if (ytPlayerState.ytInstance && ytPlayerState.ytReady) ytPlayerState.ytInstance.setVolume(v);
+      } catch (_) {}
+    });
+  }
+
+  if (wpPipBtn) {
+    wpPipBtn.addEventListener("click", () => {
+      ytPlayerState.pipOpen = !ytPlayerState.pipOpen;
+      updateWebPlayerUI();
+    });
+  }
+
+  if (ytPipHide) {
+    ytPipHide.addEventListener("click", () => {
+      ytPlayerState.pipOpen = false;
+      updateWebPlayerUI();
+    });
+  }
+
+  if (wpClose) {
+    wpClose.addEventListener("click", () => {
+      stopAllAudioEngines();
+      ytPlayerState.mode = "idle";
+      ytPlayerState.isPlaying = false;
+      ytPlayerState.activeKey = "";
+      ytPlayerState.pipOpen = false;
+      webPlayerEl.classList.add("hidden");
+      if (ytPipShell) ytPipShell.classList.remove("visible");
+      document.body.classList.remove("has-player");
+      highlightActiveTrackRows();
+    });
+  }
+
+  // Pointer-tracked specular glass sheen (delegated, zero per-card leak!)
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!reduceMotion) {
+    let sheenRaf = 0;
+    document.addEventListener("pointermove", (e) => {
+      const target = e.target && e.target.closest ? e.target.closest(".glass-sheen") : null;
+      if (!target || sheenRaf) return;
+      sheenRaf = requestAnimationFrame(() => {
+        const rect = target.getBoundingClientRect();
+        const x = ((e.clientX - rect.left) / rect.width) * 100;
+        const y = ((e.clientY - rect.top) / rect.height) * 100;
+        target.style.setProperty("--mx", `${x.toFixed(1)}%`);
+        target.style.setProperty("--my", `${y.toFixed(1)}%`);
+        sheenRaf = 0;
+      });
+    }, { passive: true });
+  }
+
+  // ==================== HELPERS ====================
   const cleanUrl = (u) => (u || DEFAULT_DB_URL).trim().replace(/\/+$/, "");
   const safeHttpUrl = (u) => (typeof u === "string" && /^https?:\/\//i.test(u.trim()) ? u.trim() : "");
 
@@ -109,7 +567,6 @@
     return nowMs - (rec.updatedAtMs || 0) <= LIVE_WINDOW_MS;
   };
 
-  // Unified normalized view over both v2.0.1/v2.0.2 records and v2.0.3 full `profile` records
   function normalizeRecord(uid, raw) {
     const rec = { uid, ...(raw || {}) };
     const p = (rec.profile && typeof rec.profile === "object") ? rec.profile : {};
@@ -172,7 +629,7 @@
     authError.classList.toggle("hidden", !msg);
   };
 
-  // Saved non-secret config
+  // Saved config
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
     if (saved.dbUrl && inputDbUrl) inputDbUrl.value = saved.dbUrl;
@@ -195,7 +652,7 @@
     });
   });
 
-  // Main View Switching
+  // View Switching
   function setActiveView(view, pushHash = true) {
     activeView = view;
     if (view !== "detail") {
@@ -384,9 +841,7 @@
           if (ok) startRealtime();
           else signOut("Session expired — please sign in again.");
         });
-        eventSource.onerror = () => {
-          setConnStatus("Polling fallback", true);
-        };
+        eventSource.onerror = () => setConnStatus("Polling fallback", true);
       } catch (_) {
         setConnStatus("Polling fallback", true);
       }
@@ -398,7 +853,10 @@
       }
     }, 12_000);
 
-    tickTimer = window.setInterval(updateLiveProgressTicks, 1_000);
+    tickTimer = window.setInterval(() => {
+      updateLiveProgressTicks();
+      tickWebPlayerProgress();
+    }, 500);
 
     if (session && session.refreshToken) {
       tokenRefreshTimer = window.setInterval(async () => {
@@ -425,6 +883,20 @@
       if (fill) fill.style.width = `${pct.toFixed(1)}%`;
       if (elapsedNode) elapsedNode.textContent = fmtTime(elapsed);
     });
+  }
+
+  // ==================== SHARED UI BUILDERS ====================
+  function makePlayIconSvg(size = 13) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "currentColor");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", "M8 5v14l11-7z");
+    svg.appendChild(path);
+    return svg;
   }
 
   function makeAvatar(url, name, extraClass = "") {
@@ -464,18 +936,49 @@
     const npBox = document.createElement("div");
     npBox.className = "now-playing-box";
 
+    const durationMs = Number(rec.track.durationMs || 0);
+    const basePos = Number(rec.track.positionMs || 0);
+    const liveElapsedMs = live
+      ? Math.min(durationMs || 600_000, basePos + Math.max(0, nowMs - Number(rec.updatedAtMs || nowMs)))
+      : basePos;
+
+    const triggerListen = (e) => {
+      e.stopPropagation();
+      const startSec = live ? Math.floor(liveElapsedMs / 1000) : 0;
+      playTracksInWebPlayer([rec.track, ...rec._recentHistory], 0, startSec);
+    };
+
     const artUrl = safeHttpUrl(rec.track.thumbnailUrl);
     if (artUrl) {
+      const wrap = document.createElement("div");
+      wrap.className = "cover-play-wrap";
+      wrap.title = live ? "Listen Along via YT Music" : "Play via YT Music";
+      wrap.addEventListener("click", triggerListen);
+
       const art = document.createElement("img");
       art.className = `cover-art${isLarge ? " lg" : ""}`;
       art.src = artUrl;
       art.alt = rec.track.title;
       art.loading = "lazy";
-      npBox.appendChild(art);
+
+      const ov = document.createElement("div");
+      ov.className = "cover-play-overlay";
+      const playC = document.createElement("button");
+      playC.type = "button";
+      playC.className = "play-circle-sm";
+      playC.setAttribute("aria-label", "Play track");
+      playC.appendChild(makePlayIconSvg(14));
+      ov.appendChild(playC);
+
+      wrap.append(art, ov);
+      npBox.appendChild(wrap);
     }
 
     const meta = document.createElement("div");
     meta.className = "track-meta";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "track-title-row";
 
     const spId = typeof rec.track.spotifyId === "string" ? rec.track.spotifyId.trim() : "";
     const titleEl = spId ? document.createElement("a") : document.createElement("div");
@@ -488,6 +991,17 @@
       titleEl.addEventListener("click", (e) => e.stopPropagation());
     }
 
+    const listenBtn = document.createElement("button");
+    listenBtn.type = "button";
+    listenBtn.className = "listen-along-btn";
+    listenBtn.appendChild(makePlayIconSvg(11));
+    const btnTxt = document.createElement("span");
+    btnTxt.textContent = live ? "Listen Along" : "Play";
+    listenBtn.appendChild(btnTxt);
+    listenBtn.addEventListener("click", triggerListen);
+
+    titleRow.append(titleEl, listenBtn);
+
     const artistEl = document.createElement("div");
     artistEl.className = "track-artist";
     artistEl.textContent = [rec.track.artist, rec.track.album].filter(Boolean).join(" • ");
@@ -495,15 +1009,10 @@
     const ctxEl = document.createElement("div");
     ctxEl.className = "track-context";
     ctxEl.textContent = rec.contextTitle ? `From ${rec.contextTitle}` : "Kacpify";
-    meta.append(titleEl, artistEl, ctxEl);
+    meta.append(titleRow, artistEl, ctxEl);
 
-    const durationMs = Number(rec.track.durationMs || 0);
     if (durationMs > 0) {
-      const basePos = Number(rec.track.positionMs || 0);
-      const elapsed = live
-        ? Math.min(durationMs, basePos + Math.max(0, nowMs - Number(rec.updatedAtMs || nowMs)))
-        : Math.min(durationMs, basePos);
-      const pct = Math.max(0, Math.min(100, (elapsed / durationMs) * 100));
+      const pct = Math.max(0, Math.min(100, (liveElapsedMs / durationMs) * 100));
 
       const progWrap = document.createElement("div");
       progWrap.className = "progress-wrap";
@@ -520,7 +1029,7 @@
       times.className = "progress-times";
       const elLeft = document.createElement("span");
       elLeft.setAttribute("data-elapsed", "1");
-      elLeft.textContent = fmtTime(elapsed);
+      elLeft.textContent = fmtTime(liveElapsedMs);
       const elRight = document.createElement("span");
       elRight.textContent = fmtTime(durationMs);
       times.append(elLeft, elRight);
@@ -533,14 +1042,54 @@
     return npBox;
   }
 
-  function makeItemRow({ title, sub, thumb, right, rightAccent = false, round = false, href = "", barPct = null }) {
-    const el = href ? document.createElement("a") : document.createElement("div");
-    el.className = "item-row";
-    if (href) {
+  function makeItemRow({
+    title,
+    sub,
+    thumb,
+    right,
+    rightAccent = false,
+    round = false,
+    href = "",
+    barPct = null,
+    playTrack = null,
+    playQueue = null,
+    playIndex = 0,
+    staggerIndex = 0
+  }) {
+    const isPlayable = Boolean(playTrack);
+    const el = (!isPlayable && href) ? document.createElement("a") : document.createElement("div");
+    el.className = "item-row stagger-in";
+    el.style.setProperty("--i", String(staggerIndex));
+
+    if (!isPlayable && href) {
       el.href = href;
       el.target = "_blank";
       el.rel = "noopener noreferrer";
     }
+
+    if (isPlayable) {
+      const key = trackMatchKey(playTrack);
+      el.setAttribute("data-track-key", key);
+      const isActive = key === ytPlayerState.activeKey;
+      if (isActive) el.classList.add("active-track");
+      el.style.cursor = "pointer";
+
+      const pBtn = document.createElement("button");
+      pBtn.type = "button";
+      pBtn.className = `row-play-btn${isActive ? " active" : ""}`;
+      pBtn.setAttribute("aria-label", `Play ${playTrack.title}`);
+      pBtn.title = "Play via YT Music";
+      pBtn.appendChild(makePlayIconSvg(12));
+
+      const doPlay = (e) => {
+        e.stopPropagation();
+        playTracksInWebPlayer(playQueue || [playTrack], playIndex, 0);
+      };
+      pBtn.addEventListener("click", doPlay);
+      el.addEventListener("click", doPlay);
+      el.appendChild(pBtn);
+    }
+
     const safeThumb = safeHttpUrl(thumb);
     if (safeThumb) {
       const img = document.createElement("img");
@@ -584,6 +1133,19 @@
       r.textContent = right;
       el.appendChild(r);
     }
+
+    if (isPlayable && href) {
+      const ext = document.createElement("a");
+      ext.className = "ext-link";
+      ext.href = href;
+      ext.target = "_blank";
+      ext.rel = "noopener noreferrer";
+      ext.title = "Open in Spotify";
+      ext.textContent = "↗";
+      ext.addEventListener("click", (e) => e.stopPropagation());
+      el.appendChild(ext);
+    }
+
     return el;
   }
 
@@ -648,10 +1210,11 @@
     listenersGrid.textContent = "";
     emptyState.classList.toggle("hidden", filtered.length > 0);
 
-    filtered.forEach((rec) => {
+    filtered.forEach((rec, idx) => {
       const live = isLiveListener(rec, nowMs);
       const card = document.createElement("article");
-      card.className = `listener-card${live ? " is-live" : ""}`;
+      card.className = `listener-card glass-sheen stagger-in${live ? " is-live" : ""}`;
+      card.style.setProperty("--i", String(idx));
       card.addEventListener("click", () => openFullProfile(rec.uid));
 
       const head = document.createElement("div");
@@ -748,10 +1311,11 @@
     profilesGrid.textContent = "";
     profilesEmpty.classList.toggle("hidden", list.length > 0);
 
-    list.forEach((rec) => {
+    list.forEach((rec, idx) => {
       const live = isLiveListener(rec, nowMs);
       const card = document.createElement("article");
-      card.className = `profile-dir-card${live ? " is-live" : ""}`;
+      card.className = `profile-dir-card glass-sheen stagger-in${live ? " is-live" : ""}`;
+      card.style.setProperty("--i", String(idx));
       card.addEventListener("click", () => openFullProfile(rec.uid));
 
       const head = document.createElement("div");
@@ -775,7 +1339,6 @@
       head.append(ident, makeStatusBadge(rec, nowMs));
       card.appendChild(head);
 
-      // 4 Mini Metrics
       const metrics = document.createElement("div");
       metrics.className = "dir-metrics";
       [
@@ -795,7 +1358,6 @@
       });
       card.appendChild(metrics);
 
-      // Highlights: #1 Most Replayed Song & #1 Favorite Artist
       const topSong = rec._mostReplayed[0];
       const favArt = rec._topArtists[0];
       const hi = document.createElement("div");
@@ -850,10 +1412,9 @@
 
     leaderboardsGrid.textContent = "";
 
-    // 1. Most Minutes Listened
     const byMinutes = [...entries].sort((a, b) => (b._stats.totalListeningMinutes || 0) - (a._stats.totalListeningMinutes || 0));
     const maxMins = Math.max(1, Number((byMinutes[0] && byMinutes[0]._stats.totalListeningMinutes) || 1));
-    const minCard = makeLeaderboardCard("Most Minutes Listened", byMinutes.slice(0, 10).map((r, i) => ({
+    leaderboardsGrid.appendChild(makeLeaderboardCard("Most Minutes Listened", 0, byMinutes.slice(0, 10).map((r, i) => ({
       rank: i + 1,
       title: r.displayName || r.uid,
       sub: `${r._stats.totalPlays || 0} plays • @${r.uid}`,
@@ -862,10 +1423,8 @@
       val: fmtMinutes(r._stats.totalListeningMinutes || 0),
       pct: ((r._stats.totalListeningMinutes || 0) / maxMins) * 100,
       onClick: () => openFullProfile(r.uid, "overview")
-    })));
-    leaderboardsGrid.appendChild(minCard);
+    }))));
 
-    // 2. Most Replayed Songs Across Everyone
     const replayedAll = [];
     entries.forEach((r) => {
       r._mostReplayed.forEach((t) => {
@@ -876,18 +1435,19 @@
     });
     replayedAll.sort((a, b) => (b.playCount || 0) - (a.playCount || 0));
     const maxPlays = Math.max(1, Number((replayedAll[0] && replayedAll[0].playCount) || 1));
-    const songCard = makeLeaderboardCard("Most Replayed Songs", replayedAll.slice(0, 10).map((t, i) => ({
+    leaderboardsGrid.appendChild(makeLeaderboardCard("Most Replayed Songs", 1, replayedAll.slice(0, 10).map((t, i) => ({
       rank: i + 1,
       title: t.title,
       sub: `${t.artist || ""} • by ${t.ownerName}`,
       thumb: t.thumbnailUrl,
       val: `${t.playCount}×`,
       pct: ((t.playCount || 0) / maxPlays) * 100,
+      playTrack: t,
+      playQueue: replayedAll.slice(0, 10),
+      playIndex: i,
       onClick: () => openFullProfile(t.ownerUid, "replayed")
-    })));
-    leaderboardsGrid.appendChild(songCard);
+    }))));
 
-    // 3. Top Artists Across Kacpify
     const artistMap = new Map();
     entries.forEach((r) => {
       r._topArtists.forEach((a) => {
@@ -914,7 +1474,7 @@
     const topArtists = Array.from(artistMap.values())
       .sort((a, b) => (b.playCount - a.playCount) || (b.listeners.size - a.listeners.size));
     const maxArtPlays = Math.max(1, (topArtists[0] && topArtists[0].playCount) || 1);
-    const artCard = makeLeaderboardCard("Top Favorite Artists", topArtists.slice(0, 10).map((a, i) => ({
+    leaderboardsGrid.appendChild(makeLeaderboardCard("Top Favorite Artists", 2, topArtists.slice(0, 10).map((a, i) => ({
       rank: i + 1,
       title: a.name,
       sub: `${a.listeners.size} listener(s)${a.minutesSpent ? ` • ${fmtMinutes(a.minutesSpent)}` : ""}`,
@@ -923,15 +1483,13 @@
       val: a.playCount > 0 ? `${a.playCount} plays` : `${a.listeners.size} fans`,
       pct: a.playCount > 0 ? (a.playCount / maxArtPlays) * 100 : 40,
       href: a.spotifyId ? `https://open.spotify.com/artist/${encodeURIComponent(a.spotifyId)}` : ""
-    })));
-    leaderboardsGrid.appendChild(artCard);
+    }))));
 
-    // 4. Biggest Libraries (Liked Songs + Playlists)
     const byLib = [...entries].sort(
       (a, b) => ((b._stats.likedSongsCount || 0) + b._playlists.length) - ((a._stats.likedSongsCount || 0) + a._playlists.length)
     );
     const maxLib = Math.max(1, ((byLib[0] && byLib[0]._stats.likedSongsCount) || 0) + ((byLib[0] && byLib[0]._playlists.length) || 0));
-    const libCard = makeLeaderboardCard("Biggest Spotify Libraries", byLib.slice(0, 10).map((r, i) => {
+    leaderboardsGrid.appendChild(makeLeaderboardCard("Biggest Spotify Libraries", 3, byLib.slice(0, 10).map((r, i) => {
       const liked = Number(r._stats.likedSongsCount || 0);
       const pls = r._playlists.length || Number(r._stats.playlistsCount || 0);
       return {
@@ -944,13 +1502,13 @@
         pct: ((liked + pls) / maxLib) * 100,
         onClick: () => openFullProfile(r.uid, "playlists")
       };
-    }));
-    leaderboardsGrid.appendChild(libCard);
+    })));
   }
 
-  function makeLeaderboardCard(title, rows) {
+  function makeLeaderboardCard(title, cardIdx, rows) {
     const card = document.createElement("section");
-    card.className = "lb-card";
+    card.className = "lb-card glass-sheen stagger-in";
+    card.style.setProperty("--i", String(cardIdx));
     const h = document.createElement("h3");
     h.textContent = title;
     card.appendChild(h);
@@ -978,6 +1536,19 @@
       rk.className = `lb-rank${r.rank <= 3 ? " top" : ""}`;
       rk.textContent = `#${r.rank}`;
       row.appendChild(rk);
+
+      if (r.playTrack) {
+        const pBtn = document.createElement("button");
+        pBtn.type = "button";
+        pBtn.className = "row-play-btn";
+        pBtn.title = "Play via YT Music";
+        pBtn.appendChild(makePlayIconSvg(12));
+        pBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          playTracksInWebPlayer(r.playQueue || [r.playTrack], r.playIndex || 0, 0);
+        });
+        row.appendChild(pBtn);
+      }
 
       const safe = safeHttpUrl(r.thumb);
       if (safe) {
@@ -1048,7 +1619,7 @@
 
     // 1. Hero Banner
     const banner = document.createElement("section");
-    banner.className = "profile-banner";
+    banner.className = "profile-banner glass-sheen";
 
     const top = document.createElement("div");
     top.className = "profile-banner-top";
@@ -1117,9 +1688,10 @@
         val: (rec._topGenres[0] || st.topGenre || "—"),
         sub: rec._topGenres.slice(1, 4).join(" • ") || "From Spotify Wrapped"
       }
-    ].forEach((item) => {
+    ].forEach((item, idx) => {
       const c = document.createElement("div");
-      c.className = "pkpi-card";
+      c.className = "pkpi-card glass-sheen stagger-in";
+      c.style.setProperty("--i", String(idx));
       const l = document.createElement("div");
       l.className = "pkpi-lbl";
       l.textContent = item.lbl;
@@ -1137,7 +1709,7 @@
     // 3. Profile Sub-Tabs
     const subTabsEl = document.createElement("div");
     subTabsEl.className = "profile-subtabs";
-    const subTabs = [
+    [
       ["overview", "Overview"],
       ["replayed", `Most Replayed (${rec._mostReplayed.length})`],
       ["artists", `Favorite Artists (${rec._topArtists.length})`],
@@ -1145,8 +1717,7 @@
       ["liked", `Liked Songs (${rec._likedSongs.length})`],
       ["history", `History (${rec._recentHistory.length})`],
       ["library", `Albums & Follows (${rec._savedAlbums.length + rec._followedArtists.length})`]
-    ];
-    subTabs.forEach(([key, label]) => {
+    ].forEach(([key, label]) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `subtab${profileSubTab === key ? " active" : ""}`;
@@ -1160,7 +1731,6 @@
     });
     profileDetailRoot.appendChild(subTabsEl);
 
-    // 4. Active Sub-Tab Body
     if (profileSubTab === "overview") renderProfileOverview(rec);
     else if (profileSubTab === "replayed") renderProfileMostReplayed(rec);
     else if (profileSubTab === "artists") renderProfileArtists(rec);
@@ -1174,15 +1744,15 @@
     const grid = document.createElement("div");
     grid.className = "overview-grid";
 
-    // Top 5 Most Replayed
     const p1 = makePanel("Most Replayed Songs", "See all →", () => { profileSubTab = "replayed"; renderProfileDetail(); });
     const list1 = document.createElement("div");
     list1.className = "track-list";
-    const maxP = Math.max(1, Number((rec._mostReplayed[0] && rec._mostReplayed[0].playCount) || 1));
-    if (!rec._mostReplayed.length) {
+    const top6Replayed = rec._mostReplayed.slice(0, 6);
+    const maxP = Math.max(1, Number((top6Replayed[0] && top6Replayed[0].playCount) || 1));
+    if (!top6Replayed.length) {
       list1.appendChild(makeEmptyInline("No play counts recorded yet."));
     } else {
-      rec._mostReplayed.slice(0, 6).forEach((t, idx) => {
+      top6Replayed.forEach((t, idx) => {
         list1.appendChild(makeItemRow({
           title: `${idx + 1}. ${t.title}`,
           sub: `${t.artist || ""}${t.minutesSpent ? ` • ${fmtMinutes(t.minutesSpent)}` : ""}`,
@@ -1190,13 +1760,16 @@
           right: `${t.playCount || 0}×`,
           rightAccent: true,
           barPct: ((t.playCount || 0) / maxP) * 100,
-          href: t.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}` : ""
+          href: t.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}` : "",
+          playTrack: t,
+          playQueue: rec._mostReplayed,
+          playIndex: idx,
+          staggerIndex: idx
         }));
       });
     }
     p1.appendChild(list1);
 
-    // Top 6 Favorite Artists
     const p2 = makePanel("Favorite Artists", "See all →", () => { profileSubTab = "artists"; renderProfileDetail(); });
     const list2 = document.createElement("div");
     list2.className = "track-list";
@@ -1211,13 +1784,13 @@
           round: true,
           right: a.playCount ? `${a.playCount} plays` : "Top",
           rightAccent: true,
-          href: a.spotifyId ? `https://open.spotify.com/artist/${encodeURIComponent(a.spotifyId)}` : ""
+          href: a.spotifyId ? `https://open.spotify.com/artist/${encodeURIComponent(a.spotifyId)}` : "",
+          staggerIndex: idx
         }));
       });
     }
     p2.appendChild(list2);
 
-    // Playlists Preview (clickable straight to that playlist's tracklist!)
     const p3 = makePanel("Playlists", "Browse all tracks →", () => { profileSubTab = "playlists"; renderProfileDetail(); });
     const list3 = document.createElement("div");
     list3.className = "track-list";
@@ -1231,7 +1804,8 @@
           sub: pl.subtitle || "Spotify Playlist",
           thumb: pl.thumbnailUrl,
           right: trackCnt ? `${trackCnt} tracks →` : "Inspect →",
-          rightAccent: true
+          rightAccent: true,
+          staggerIndex: idx
         });
         row.style.cursor = "pointer";
         row.addEventListener("click", () => {
@@ -1244,20 +1818,24 @@
     }
     p3.appendChild(list3);
 
-    // Recent Plays Preview
     const p4 = makePanel("Recent Listening History", "Full history →", () => { profileSubTab = "history"; renderProfileDetail(); });
     const list4 = document.createElement("div");
     list4.className = "track-list";
-    if (!rec._recentHistory.length) {
+    const recent6 = rec._recentHistory.slice(0, 6);
+    if (!recent6.length) {
       list4.appendChild(makeEmptyInline("No recent plays yet."));
     } else {
-      rec._recentHistory.slice(0, 6).forEach((item) => {
+      recent6.forEach((item, idx) => {
         list4.appendChild(makeItemRow({
           title: item.title || "Track",
           sub: item.artist || "",
           thumb: item.thumbnailUrl,
           right: fmtAgo(item.playedAtMs),
-          href: item.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(item.spotifyId)}` : ""
+          href: item.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(item.spotifyId)}` : "",
+          playTrack: item,
+          playQueue: rec._recentHistory,
+          playIndex: idx,
+          staggerIndex: idx
         }));
       });
     }
@@ -1284,7 +1862,11 @@
           right: `${t.playCount || 0}× • ${fmtMinutes(t.minutesSpent || 0)}`,
           rightAccent: true,
           barPct: ((t.playCount || 0) / maxP) * 100,
-          href: t.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}` : ""
+          href: t.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}` : "",
+          playTrack: t,
+          playQueue: rec._mostReplayed,
+          playIndex: idx,
+          staggerIndex: idx
         }));
       });
     }
@@ -1302,7 +1884,11 @@
           sub: [t.artist, t.album].filter(Boolean).join(" • "),
           thumb: t.thumbnailUrl,
           right: t.durationMs ? fmtTime(t.durationMs) : "Spotify",
-          href: t.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}` : ""
+          href: t.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}` : "",
+          playTrack: t,
+          playQueue: rec._spotifyTopTracks,
+          playIndex: idx,
+          staggerIndex: idx
         }));
       });
       spPanel.appendChild(spList);
@@ -1321,7 +1907,8 @@
     grid.className = "artists-grid";
     rec._topArtists.forEach((a, idx) => {
       const card = a.spotifyId ? document.createElement("a") : document.createElement("div");
-      card.className = "artist-card";
+      card.className = "artist-card glass-sheen stagger-in";
+      card.style.setProperty("--i", String(idx));
       if (a.spotifyId) {
         card.href = `https://open.spotify.com/artist/${encodeURIComponent(a.spotifyId)}`;
         card.target = "_blank";
@@ -1368,7 +1955,6 @@
     const explorer = document.createElement("div");
     explorer.className = "playlist-explorer";
 
-    // Left Playlist Sidebar
     const sidebar = document.createElement("div");
     sidebar.className = "playlist-sidebar";
     playlists.forEach((pl, idx) => {
@@ -1412,9 +1998,8 @@
       sidebar.appendChild(btn);
     });
 
-    // Right Playlist Tracklist Viewer
     const viewer = document.createElement("section");
-    viewer.className = "playlist-viewer";
+    viewer.className = "playlist-viewer glass-sheen";
 
     const vHead = document.createElement("div");
     vHead.className = "pl-viewer-head";
@@ -1444,6 +2029,19 @@
     vMeta.append(vt, vs);
     vHead.appendChild(vMeta);
 
+    const tracks = Array.isArray(activePl.tracks) ? activePl.tracks : [];
+    if (tracks.length > 0) {
+      const playAll = document.createElement("button");
+      playAll.type = "button";
+      playAll.className = "listen-along-btn";
+      playAll.appendChild(makePlayIconSvg(11));
+      const lbl = document.createElement("span");
+      lbl.textContent = "Play All";
+      playAll.appendChild(lbl);
+      playAll.addEventListener("click", () => playTracksInWebPlayer(tracks, 0, 0));
+      vHead.appendChild(playAll);
+    }
+
     if (activePl.spotifyId) {
       const spBtn = document.createElement("a");
       spBtn.className = "nav-btn accent-outline";
@@ -1455,7 +2053,6 @@
     }
     viewer.appendChild(vHead);
 
-    const tracks = Array.isArray(activePl.tracks) ? activePl.tracks : [];
     if (tracks.length > 0) {
       const filterInput = document.createElement("input");
       filterInput.type = "search";
@@ -1498,7 +2095,11 @@
         sub: [t.artist, t.album].filter(Boolean).join(" • "),
         thumb: t.thumbnailUrl,
         right: t.durationMs ? fmtTime(t.durationMs) : "",
-        href: t.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}` : ""
+        href: t.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(t.spotifyId)}` : "",
+        playTrack: t,
+        playQueue: filtered,
+        playIndex: idx,
+        staggerIndex: idx
       }));
     });
   }
@@ -1525,13 +2126,17 @@
         ? rec._likedSongs.filter((s) => `${s.title || ""} ${s.artist || ""} ${s.album || ""}`.toLowerCase().includes(q))
         : rec._likedSongs;
       if (!items.length) list.appendChild(makeEmptyInline("No liked songs match your filter."));
-      items.forEach((s) => {
+      items.forEach((s, idx) => {
         list.appendChild(makeItemRow({
           title: s.title || "Song",
           sub: [s.artist, s.album].filter(Boolean).join(" • "),
           thumb: s.thumbnailUrl,
           right: s.durationMs ? fmtTime(s.durationMs) : (s.likedAtMs ? fmtAgo(s.likedAtMs) : ""),
-          href: s.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(s.spotifyId)}` : ""
+          href: s.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(s.spotifyId)}` : "",
+          playTrack: s,
+          playQueue: items,
+          playIndex: idx,
+          staggerIndex: idx
         }));
       });
     };
@@ -1551,14 +2156,18 @@
     }
     const list = document.createElement("div");
     list.className = "track-list";
-    rec._recentHistory.forEach((item) => {
+    rec._recentHistory.forEach((item, idx) => {
       const clock = item.playedAtMs ? new Date(item.playedAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
       list.appendChild(makeItemRow({
         title: item.title || "Track",
         sub: [item.artist, item.album].filter(Boolean).join(" • "),
         thumb: item.thumbnailUrl,
         right: `${fmtAgo(item.playedAtMs)}${clock ? ` • ${clock}` : ""}`,
-        href: item.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(item.spotifyId)}` : ""
+        href: item.spotifyId ? `https://open.spotify.com/track/${encodeURIComponent(item.spotifyId)}` : "",
+        playTrack: item,
+        playQueue: rec._recentHistory,
+        playIndex: idx,
+        staggerIndex: idx
       }));
     });
     panel.appendChild(list);
@@ -1575,14 +2184,15 @@
     if (!rec._followedArtists.length) {
       artList.appendChild(makeEmptyInline("No followed artists synced."));
     } else {
-      rec._followedArtists.forEach((a) => {
+      rec._followedArtists.forEach((a, idx) => {
         artList.appendChild(makeItemRow({
           title: a.name || "Artist",
           sub: "Followed on Spotify",
           thumb: a.avatarUrl,
           round: true,
           right: a.spotifyId ? "Open ↗" : "",
-          href: a.spotifyId ? `https://open.spotify.com/artist/${encodeURIComponent(a.spotifyId)}` : ""
+          href: a.spotifyId ? `https://open.spotify.com/artist/${encodeURIComponent(a.spotifyId)}` : "",
+          staggerIndex: idx
         }));
       });
     }
@@ -1594,13 +2204,14 @@
     if (!rec._savedAlbums.length) {
       albList.appendChild(makeEmptyInline("No saved albums synced."));
     } else {
-      rec._savedAlbums.forEach((a) => {
+      rec._savedAlbums.forEach((a, idx) => {
         albList.appendChild(makeItemRow({
           title: a.title || "Album",
           sub: a.subtitle || "Saved Album",
           thumb: a.thumbnailUrl,
           right: a.spotifyId ? "Open ↗" : "",
-          href: a.spotifyId ? `https://open.spotify.com/album/${encodeURIComponent(a.spotifyId)}` : ""
+          href: a.spotifyId ? `https://open.spotify.com/album/${encodeURIComponent(a.spotifyId)}` : "",
+          staggerIndex: idx
         }));
       });
     }
@@ -1612,7 +2223,7 @@
 
   function makePanel(title, actionLabel = "", onAction = null) {
     const p = document.createElement("section");
-    p.className = "panel";
+    p.className = "panel glass-sheen";
     const head = document.createElement("div");
     head.className = "panel-head";
     const h = document.createElement("h3");
@@ -1645,7 +2256,6 @@
     refreshBtn.classList.remove("hidden");
     logoutBtn.classList.remove("hidden");
 
-    // Deep-link support: #profile/<uid>
     const m = location.hash.match(/^#profile\/(.+)$/);
     if (m) {
       const uid = decodeURIComponent(m[1]);
@@ -1663,6 +2273,7 @@
 
   function signOut(errMessage = "") {
     stopRealtime();
+    stopAllAudioEngines();
     session = null;
     listenersMap = {};
     selectedUid = null;
@@ -1673,50 +2284,55 @@
     connPill.classList.add("hidden");
     refreshBtn.classList.add("hidden");
     logoutBtn.classList.add("hidden");
+    if (webPlayerEl) webPlayerEl.classList.add("hidden");
+    if (ytPipShell) ytPipShell.classList.remove("visible");
+    document.body.classList.remove("has-player");
     showError(errMessage);
   }
 
-  authForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    showError("");
-    authSubmit.disabled = true;
-    authSubmit.textContent = "Connecting...";
+  if (authForm) {
+    authForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showError("");
+      authSubmit.disabled = true;
+      authSubmit.textContent = "Connecting...";
 
-    try {
-      const dbUrl = cleanUrl(inputDbUrl ? inputDbUrl.value : DEFAULT_DB_URL);
-      let idToken = "";
-      let refreshToken = "";
-      let expiresAtMs = 0;
-      let apiKey = (inputApiKey ? inputApiKey.value : DEFAULT_API_KEY).trim() || DEFAULT_API_KEY;
+      try {
+        const dbUrl = cleanUrl(inputDbUrl ? inputDbUrl.value : DEFAULT_DB_URL);
+        let idToken = "";
+        let refreshToken = "";
+        let expiresAtMs = 0;
+        let apiKey = (inputApiKey ? inputApiKey.value : DEFAULT_API_KEY).trim() || DEFAULT_API_KEY;
 
-      if (authMode === "email") {
-        const email = (inputEmail.value || "").trim();
-        const password = inputPassword.value || "";
-        if (!email || !password) throw new Error("Enter your Firebase owner email and password.");
+        if (authMode === "email") {
+          const email = (inputEmail.value || "").trim();
+          const password = inputPassword.value || "";
+          if (!email || !password) throw new Error("Enter your Firebase owner email and password.");
 
-        const auth = await signInWithFirebaseEmail(apiKey, email, password);
-        idToken = auth.idToken;
-        refreshToken = auth.refreshToken;
-        expiresAtMs = auth.expiresAtMs;
+          const auth = await signInWithFirebaseEmail(apiKey, email, password);
+          idToken = auth.idToken;
+          refreshToken = auth.refreshToken;
+          expiresAtMs = auth.expiresAtMs;
 
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({ dbUrl, apiKey, email }));
-      } else {
-        idToken = (inputToken.value || "").trim();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({ dbUrl, apiKey, email: (inputEmail.value || "").trim() }));
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({ dbUrl, apiKey, email }));
+        } else {
+          idToken = (inputToken.value || "").trim();
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({ dbUrl, apiKey, email: (inputEmail.value || "").trim() }));
+        }
+
+        session = { dbUrl, apiKey, idToken, refreshToken, expiresAtMs };
+        await fetchSnapshotOnce();
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+        enterDashboard();
+      } catch (err) {
+        session = null;
+        showError(err && err.message ? err.message : "Could not connect to Firebase.");
+      } finally {
+        authSubmit.disabled = false;
+        authSubmit.textContent = "Unlock Live Dashboard";
       }
-
-      session = { dbUrl, apiKey, idToken, refreshToken, expiresAtMs };
-      await fetchSnapshotOnce();
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
-      enterDashboard();
-    } catch (err) {
-      session = null;
-      showError(err && err.message ? err.message : "Could not connect to Firebase.");
-    } finally {
-      authSubmit.disabled = false;
-      authSubmit.textContent = "Unlock Live Dashboard";
-    }
-  });
+    });
+  }
 
   if (refreshBtn) {
     refreshBtn.addEventListener("click", () => {
