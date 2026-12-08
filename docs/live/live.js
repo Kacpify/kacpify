@@ -234,9 +234,11 @@
     tab.addEventListener("click", () => setActiveView(tab.dataset.view || "live"));
   });
 
-  profileBackBtn.addEventListener("click", () => {
-    setActiveView(previousListView || "profiles");
-  });
+  if (profileBackBtn) {
+    profileBackBtn.addEventListener("click", () => {
+      setActiveView(previousListView || "profiles");
+    });
+  }
 
   window.addEventListener("popstate", () => {
     if (!session) return;
@@ -1716,13 +1718,15 @@
     }
   });
 
-  refreshBtn.addEventListener("click", () => {
-    fetchSnapshotOnce().catch((err) => setConnStatus(err.message || "Refresh failed", true));
-  });
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => {
+      fetchSnapshotOnce().catch((err) => setConnStatus(err.message || "Refresh failed", true));
+    });
+  }
 
-  logoutBtn.addEventListener("click", () => signOut(""));
+  if (logoutBtn) logoutBtn.addEventListener("click", () => signOut(""));
 
-  searchInput.addEventListener("input", () => renderLiveFeed());
+  if (searchInput) searchInput.addEventListener("input", () => renderLiveFeed());
   filterPills.forEach((pill) => {
     pill.addEventListener("click", () => {
       currentFilter = pill.dataset.filter || "all";
@@ -1731,8 +1735,8 @@
     });
   });
 
-  profilesSearch.addEventListener("input", () => renderProfilesTab());
-  profilesSort.addEventListener("change", () => renderProfilesTab());
+  if (profilesSearch) profilesSearch.addEventListener("input", () => renderProfilesTab());
+  if (profilesSort) profilesSort.addEventListener("change", () => renderProfilesTab());
 
   // Restore session across reloads
   (async function restoreSession() {

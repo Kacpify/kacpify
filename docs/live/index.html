@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="live.css" />
+  <link rel="stylesheet" href="live.css?v=204" />
 </head>
 <body>
   <div class="ambient-glow" aria-hidden="true"></div>
@@ -56,7 +56,7 @@
           <button type="button" class="auth-tab" data-mode="token" role="tab" aria-selected="false">Token / Direct</button>
         </div>
 
-        <form id="auth-form" autocomplete="on">
+        <form id="auth-form" action="javascript:void(0)" novalidate autocomplete="on">
           <div id="mode-email-fields">
             <label class="field">
               <span>Owner Email</span>
@@ -224,6 +224,6 @@
     </section>
   </main>
 
-  <script src="live.js" defer></script>
+  <script src="live.js?v=204" defer></script>
 </body>
 </html>

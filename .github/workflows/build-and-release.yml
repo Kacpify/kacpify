@@ -4,6 +4,10 @@ on:
   push:
     branches: [ main, master ]
     tags: [ 'v*' ]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - '.github/workflows/**'
   workflow_dispatch:
     inputs:
       release_tag:
