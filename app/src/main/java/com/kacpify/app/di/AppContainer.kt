@@ -1,6 +1,7 @@
 package com.kacpify.app.di
 
 import android.content.Context
+import com.kacpify.app.data.live.LivePresenceReporter
 import com.kacpify.app.data.local.KacpifyDatabase
 import com.kacpify.app.data.local.SettingsStore
 import com.kacpify.app.data.repository.DownloadManager
@@ -39,6 +40,7 @@ class AppContainer(context: Context) {
 
     val settingsStore = SettingsStore(appContext)
     val appUpdater = AppUpdater(appContext, httpClient)
+    val livePresenceReporter = LivePresenceReporter(httpClient)
     val spotifySessionStore = SpotifySessionStore(appContext)
     val spotifyApiClient = SpotifyApiClient(httpClient, spotifySessionStore)
     val pathfinderClient = com.kacpify.app.data.spotify.SpotifyPathfinderClient(httpClient, spotifySessionStore)

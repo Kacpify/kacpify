@@ -1,6 +1,8 @@
 package com.kacpify.app
 
 import com.google.gson.JsonParser
+import com.kacpify.app.data.live.LivePresencePayloadBuilder
+import com.kacpify.app.data.live.RecentPlayedSnapshot
 import com.kacpify.app.data.local.AppAccentColor
 import com.kacpify.app.data.local.AppFontStyle
 import com.kacpify.app.data.local.AppThemeMode
@@ -708,5 +710,54 @@ class KacpifySyncAndUpdaterTest {
             "Kacpify-debug.apk",
             AppVersionComparator.selectBestApkAsset(assets, isDebugBuild = true)?.first
         )
+    }
+
+    // ======================== KACPIFY 2.0.1 LIVE LISTENING PRESENCE TESTS ========================
+
+    @Test
+    fun livePresencePayloadBuilder_sanitizesFirebaseKeysAndBuildsValidPresenceJson() {
+        val cleanKey = LivePresencePayloadBuilder.sanitizeListenerKey("user.name#1/test\$2[a]", "Fallback")
+        assertFalse(cleanKey.contains('.'))
+        assertFalse(cleanKey.contains('#'))
+        assertFalse(cleanKey.contains('$'))
+        assertFalse(cleanKey.contains('['))
+        assertFalse(cleanKey.contains(']'))
+        assertFalse(cleanKey.contains('/'))
+        assertEquals("user_name_1_test_2_a", cleanKey)
+
+        val track = Track(
+            id = "sp:6GyFP1nfCDB8lbD2bG0Hq9",
+            title = "Midnight City",
+            artist = "M83",
+            album = "Hurry Up, We're Dreaming",
+            thumbnailUrl = "https://i.scdn.co/image/m83",
+            durationMs = 243_960L,
+            spotifyId = "6GyFP1nfCDB8lbD2bG0Hq9"
+        )
+        val recents1 = LivePresencePayloadBuilder.appendRecentTrack(emptyList(), track, nowMs = 1_700_000_000_000L)
+        val recents2 = LivePresencePayloadBuilder.appendRecentTrack(recents1, track, nowMs = 1_700_000_010_000L)
+        assertEquals(1, recents2.size)
+
+        val raw = LivePresencePayloadBuilder.buildPayloadJson(
+            uid = cleanKey,
+            displayName = "Kacper",
+            avatarUrl = "https://i.scdn.co/image/avatar",
+            isPlaying = true,
+            track = track,
+            positionMs = 42_000L,
+            durationMs = 243_960L,
+            contextTitle = "Liked Songs",
+            recentTracks = recents2,
+            appVersion = "2.0.1",
+            deviceLabel = "Xiaomi Redmi Note 9",
+            updatedAtMs = 1_700_000_010_000L
+        )
+        val json = JsonParser.parseString(raw).asJsonObject
+        assertEquals("Kacper", json.get("displayName").asString)
+        assertTrue(json.get("isPlaying").asBoolean)
+        assertEquals("playing", json.get("status").asString)
+        assertEquals(1_700_000_010_000L, json.get("updatedAtMs").asLong)
+        assertEquals("Midnight City", json.getAsJsonObject("track").get("title").asString)
+        assertEquals(1, json.getAsJsonArray("recentTracks").size())
     }
 }

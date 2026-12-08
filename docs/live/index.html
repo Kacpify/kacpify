@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#050608" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Kacpify Live — Listener Activity</title>
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="live.css" />
+</head>
+<body>
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <header class="nav-shell">
+    <nav class="nav-inner" aria-label="Primary">
+      <a href="../" class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>Kacpify</span>
+        <span class="brand-ver">LIVE</span>
+      </a>
+      <div class="nav-right">
+        <span class="conn-pill hidden" id="conn-pill">
+          <span class="conn-dot" id="conn-dot"></span>
+          <span id="conn-text">Connecting...</span>
+        </span>
+        <button type="button" class="nav-btn hidden" id="refresh-btn">Refresh</button>
+        <button type="button" class="nav-btn danger hidden" id="logout-btn">Sign Out</button>
+        <a href="../" class="nav-link">Home</a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
+    <!-- Owner Auth Gate -->
+    <section class="auth-wrap" id="auth-gate">
+      <div class="auth-card">
+        <div class="kicker">Owner Dashboard</div>
+        <h1>Kacpify Live</h1>
+        <p class="auth-sub">
+          Real-time listening board for opted-in Kacpify users. Sign in with your Firebase owner account to unlock live streaming.
+        </p>
+
+        <div class="auth-tabs" role="tablist">
+          <button type="button" class="auth-tab active" data-mode="email" role="tab" aria-selected="true">Owner Login</button>
+          <button type="button" class="auth-tab" data-mode="token" role="tab" aria-selected="false">Token / Direct</button>
+        </div>
+
+        <form id="auth-form" autocomplete="on">
+          <label class="field">
+            <span>Firebase Realtime Database URL</span>
+            <input
+              type="url"
+              id="input-db-url"
+              value="https://kacpify-live-default-rtdb.europe-west1.firebasedatabase.app"
+              required
+              placeholder="https://your-project-default-rtdb.europe-west1.firebasedatabase.app"
+            />
+          </label>
+
+          <div id="mode-email-fields">
+            <label class="field">
+              <span>Firebase Web API Key</span>
+              <input
+                type="text"
+                id="input-api-key"
+                placeholder="AIzaSy..."
+                autocomplete="off"
+              />
+              <small class="field-hint">
+                Don't see a Web API Key? In Firebase Console → <strong>Project Settings → General</strong> → click the <code>&lt;/&gt;</code> Web icon to add a web app (or refresh after enabling Auth), then copy <code>apiKey</code>. Saved only in this browser.
+              </small>
+            </label>
+
+            <label class="field">
+              <span>Owner Email</span>
+              <input type="email" id="input-email" placeholder="you@example.com" autocomplete="username" />
+            </label>
+
+            <label class="field">
+              <span>Owner Password</span>
+              <input type="password" id="input-password" placeholder="••••••••" autocomplete="current-password" />
+            </label>
+          </div>
+
+          <div id="mode-token-fields" class="hidden">
+            <label class="field">
+              <span>Auth Token / Database Secret (optional)</span>
+              <input type="password" id="input-token" placeholder="Paste ID token or Database Secret" autocomplete="off" />
+              <small class="field-hint">
+                Use this if connecting via a Firebase Database Secret or custom token. Leave blank only if your DB rules allow public reads.
+              </small>
+            </label>
+          </div>
+
+          <p class="auth-error hidden" id="auth-error" role="alert"></p>
+
+          <button type="submit" class="btn-primary" id="auth-submit">
+            Unlock Live Dashboard
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Real-Time Dashboard -->
+    <section class="dashboard hidden" id="dashboard">
+      <div class="dash-header">
+        <div>
+          <span class="kicker">Real-Time Presence</span>
+          <h2>Listening Activity</h2>
+        </div>
+        <div class="dash-meta" id="last-sync-label">Waiting for events...</div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-label">Listening Now</span>
+          <strong class="kpi-value accent" id="kpi-playing">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Active (15m)</span>
+          <strong class="kpi-value" id="kpi-recent">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Opted-In Listeners</span>
+          <strong class="kpi-value" id="kpi-total">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Top Track Right Now</span>
+          <strong class="kpi-value small" id="kpi-top-track">—</strong>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <input
+          type="search"
+          id="search-input"
+          class="search-input"
+          placeholder="Search listener, song, artist, or device..."
+          aria-label="Filter listeners"
+        />
+        <div class="filter-pills" role="group" aria-label="Status filter">
+          <button type="button" class="pill active" data-filter="all">All</button>
+          <button type="button" class="pill" data-filter="playing">Listening Now</button>
+          <button type="button" class="pill" data-filter="idle">Paused / Idle</button>
+        </div>
+      </div>
+
+      <div class="listeners-grid" id="listeners-grid"></div>
+
+      <div class="empty-state hidden" id="empty-state">
+        <h3>No opted-in listeners yet</h3>
+        <p>When someone opts in to <strong>Live Listening Activity</strong> in Kacpify v2.0.1+ and plays a song, they appear here automatically in real time.</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="live.js" defer></script>
+</body>
+</html>

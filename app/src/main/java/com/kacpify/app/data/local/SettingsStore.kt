@@ -307,6 +307,8 @@ data class KacpifySettings(
     val autoCheckUpdates: Boolean = true,
     val skippedUpdateVersion: String = "",
     val lastUpdateCheckMs: Long = 0L,
+    val shareLiveListening: Boolean = false,
+    val liveListeningPromptHandled: Boolean = false,
 
     // --- UI Customization Studio (34+ real controls) ---
     val themeMode: AppThemeMode = AppThemeMode.LIQUID_GLASS,
@@ -572,4 +574,10 @@ class SettingsStore(private val context: Context) {
     suspend fun setPerformanceMode(mode: PerformanceMode) = update { it.copy(performanceMode = mode) }
     suspend fun setSkippedUpdateVersion(version: String) = update { it.copy(skippedUpdateVersion = version) }
     suspend fun setLastUpdateCheckMs(ts: Long) = update { it.copy(lastUpdateCheckMs = ts) }
+    suspend fun setShareLiveListening(enabled: Boolean) = update {
+        it.copy(shareLiveListening = enabled, liveListeningPromptHandled = true)
+    }
+    suspend fun dismissLiveListeningPrompt() = update {
+        it.copy(liveListeningPromptHandled = true)
+    }
 }

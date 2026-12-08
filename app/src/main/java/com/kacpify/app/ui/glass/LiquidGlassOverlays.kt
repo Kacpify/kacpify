@@ -39,14 +39,18 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -85,12 +89,94 @@ class ModalBackdropScaleState {
 val LocalModalBackdropScale = staticCompositionLocalOf { ModalBackdropScaleState() }
 
 /**
+ * Root-level overlay portal so any [LiquidGlassBottomSheet] or [LiquidGlassDialog] opened from
+ * inside a NavHost destination (e.g., playlist 3-dots menu, settings dialogs) always renders in
+ * LAYER 4 above the floating MiniPlayer and Bottom Navigation Bar with live backdrop refraction.
+ */
+@Stable
+class OverlayPortalEntry(
+    val id: Any,
+    initialContent: @Composable () -> Unit
+) {
+    var content by mutableStateOf(initialContent)
+}
+
+@Stable
+class RootOverlayPortalState {
+    val entries = mutableStateListOf<OverlayPortalEntry>()
+
+    fun upsert(id: Any, content: @Composable () -> Unit) {
+        val existing = entries.firstOrNull { it.id === id }
+        if (existing != null) {
+            existing.content = content
+        } else {
+            entries.add(OverlayPortalEntry(id, content))
+        }
+    }
+
+    fun remove(id: Any) {
+        entries.removeAll { it.id === id }
+    }
+}
+
+val LocalRootOverlayPortal = staticCompositionLocalOf<RootOverlayPortalState?> { null }
+val LocalInsideRootOverlayPortal = staticCompositionLocalOf { false }
+
+@Composable
+fun RootOverlayPortalHost(state: RootOverlayPortalState) {
+    CompositionLocalProvider(LocalInsideRootOverlayPortal provides true) {
+        state.entries.forEach { entry ->
+            key(entry.id) {
+                entry.content()
+            }
+        }
+    }
+}
+
+/**
  * In-window Apple Music / iOS 26 Liquid Glass floating bottom sheet.
- * Because it renders in the same window as the captured backdrop layers, it achieves real-time
- * AGSL optical refraction, chromatic dispersion, and blur of whatever screen/Now Playing is behind it.
+ * Because it renders in the same window as the captured backdrop layers (and automatically portals
+ * above MiniPlayer & NavBar when opened from inside NavHost), it achieves full-screen coverage and
+ * real-time AGSL optical refraction without bottom-bar overlap.
  */
 @Composable
 fun LiquidGlassBottomSheet(
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    maxHeightFraction: Float = 0.86f,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val portal = LocalRootOverlayPortal.current
+    val insidePortal = LocalInsideRootOverlayPortal.current
+    if (portal != null && !insidePortal) {
+        val entryId = remember { Any() }
+        val onDismissState = rememberUpdatedState(onDismiss)
+        val modifierState = rememberUpdatedState(modifier)
+        val maxHeightState = rememberUpdatedState(maxHeightFraction)
+        val contentState = rememberUpdatedState(content)
+        DisposableEffect(portal, entryId) {
+            portal.upsert(entryId) {
+                LiquidGlassBottomSheetContent(
+                    onDismiss = { onDismissState.value() },
+                    modifier = modifierState.value,
+                    maxHeightFraction = maxHeightState.value,
+                    content = { contentState.value.invoke(this) }
+                )
+            }
+            onDispose { portal.remove(entryId) }
+        }
+        return
+    }
+    LiquidGlassBottomSheetContent(
+        onDismiss = onDismiss,
+        modifier = modifier,
+        maxHeightFraction = maxHeightFraction,
+        content = content
+    )
+}
+
+@Composable
+private fun LiquidGlassBottomSheetContent(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     maxHeightFraction: Float = 0.86f,
@@ -276,9 +362,42 @@ fun LiquidGlassBottomSheet(
 
 /**
  * In-window Liquid Glass floating dialog with spring overshoot pop-in and live GPU refraction.
+ * Automatically portals to LAYER 4 when opened from inside a NavHost screen.
  */
 @Composable
 fun LiquidGlassDialog(
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val portal = LocalRootOverlayPortal.current
+    val insidePortal = LocalInsideRootOverlayPortal.current
+    if (portal != null && !insidePortal) {
+        val entryId = remember { Any() }
+        val onDismissState = rememberUpdatedState(onDismiss)
+        val modifierState = rememberUpdatedState(modifier)
+        val contentState = rememberUpdatedState(content)
+        DisposableEffect(portal, entryId) {
+            portal.upsert(entryId) {
+                LiquidGlassDialogContent(
+                    onDismiss = { onDismissState.value() },
+                    modifier = modifierState.value,
+                    content = { contentState.value.invoke(this) }
+                )
+            }
+            onDispose { portal.remove(entryId) }
+        }
+        return
+    }
+    LiquidGlassDialogContent(
+        onDismiss = onDismiss,
+        modifier = modifier,
+        content = content
+    )
+}
+
+@Composable
+private fun LiquidGlassDialogContent(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit

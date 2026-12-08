@@ -51,9 +51,13 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -120,11 +124,16 @@ import com.kacpify.app.ui.components.TrackQuickActions
 import com.kacpify.app.ui.components.rememberKacpifyHaptics
 import com.kacpify.app.ui.glass.AppleDarkAmbientCanvas
 import com.kacpify.app.ui.glass.FloatingLiquidGlassToast
+import com.kacpify.app.ui.glass.LiquidGlassDialog
 import com.kacpify.app.ui.glass.LiquidGlassTier
+import com.kacpify.app.ui.glass.LocalInsideRootOverlayPortal
 import com.kacpify.app.ui.glass.LocalLiquidGlassBackdrop
 import com.kacpify.app.ui.glass.LocalLiquidGlassComposite
 import com.kacpify.app.ui.glass.LocalModalBackdropScale
+import com.kacpify.app.ui.glass.LocalRootOverlayPortal
 import com.kacpify.app.ui.glass.ModalBackdropScaleState
+import com.kacpify.app.ui.glass.RootOverlayPortalHost
+import com.kacpify.app.ui.glass.RootOverlayPortalState
 import com.kacpify.app.ui.glass.liquidGlass
 import com.kacpify.app.ui.glass.liquidGlassBackdropSource
 import com.kacpify.app.ui.glass.rememberGlassTouchState
@@ -260,11 +269,13 @@ private fun KacpifyMainApp(
     // Single clean screen backdrop layer recorded ONLY on API 33+ non-LITE hardware!
     val screenBackdrop = rememberLiquidGlassBackdrop()
     val modalScaleState = remember { ModalBackdropScaleState() }
+    val rootOverlayPortal = remember { RootOverlayPortalState() }
 
     val repository = container.musicRepository
     val playerController = container.playerController
     val downloadManager = container.downloadManager
     val appUpdater = container.appUpdater
+    val livePresence = container.livePresenceReporter
 
     val playbackState by playerController.uiState.collectAsState()
     val likedTracks by repository.observeLikedTracks().collectAsState(initial = emptyList())
@@ -363,6 +374,48 @@ private fun KacpifyMainApp(
                     append(parts.joinToString(", "))
                 }
                 showToast(msg)
+            }
+        }
+    }
+
+    // Opt-in Live Listening Activity Heartbeat (strictly idle when user opted out)
+    LaunchedEffect(
+        settings.shareLiveListening,
+        settings.offlineMode,
+        session.isLoggedIn,
+        session.userId,
+        playbackState.currentTrack?.id,
+        playbackState.isPlaying
+    ) {
+        if (!settings.shareLiveListening || settings.offlineMode || !session.isLoggedIn || !livePresence.isConfigured()) {
+            return@LaunchedEffect
+        }
+        val track = playbackState.currentTrack
+        val progress = playerController.playbackProgress.value
+        livePresence.reportState(
+            session = session,
+            isPlaying = playbackState.isPlaying,
+            track = track,
+            positionMs = progress.positionMs,
+            durationMs = progress.durationMs,
+            contextTitle = playbackState.contextTitle,
+            recentHistorySeed = recentlyPlayed
+        )
+        if (playbackState.isPlaying && track != null) {
+            while (isActive) {
+                delay(25_000L)
+                val latestState = playerController.uiState.value
+                val latestProgress = playerController.playbackProgress.value
+                if (!latestState.isPlaying || latestState.currentTrack == null) break
+                livePresence.reportState(
+                    session = session,
+                    isPlaying = true,
+                    track = latestState.currentTrack,
+                    positionMs = latestProgress.positionMs,
+                    durationMs = latestProgress.durationMs,
+                    contextTitle = latestState.contextTitle,
+                    recentHistorySeed = recentlyPlayed
+                )
             }
         }
     }
@@ -513,6 +566,9 @@ private fun KacpifyMainApp(
 
     fun performLogout() {
         scope.launch {
+            if (settings.shareLiveListening) {
+                livePresence.clearPresence(session)
+            }
             clearSpotifyWebCookies()
             container.spotifySessionStore.clearSession()
             container.settingsStore.setOnboardingCompleted(false)
@@ -619,7 +675,8 @@ private fun KacpifyMainApp(
         LocalPlaybackIsPlaying provides playbackState.isPlaying,
         LocalPlaybackProgress provides playerController.playbackProgress,
         LocalTrackQuickActions provides quickActions,
-        LocalModalBackdropScale provides modalScaleState
+        LocalModalBackdropScale provides modalScaleState,
+        LocalRootOverlayPortal provides rootOverlayPortal
     ) {
         Box(
             modifier = Modifier
@@ -982,6 +1039,23 @@ private fun KacpifyMainApp(
                                     onRerunSetup = {
                                         scope.launch { container.settingsStore.setOnboardingCompleted(false) }
                                     },
+                                    onToggleLiveListening = { enabled ->
+                                        scope.launch {
+                                            container.settingsStore.setShareLiveListening(enabled)
+                                            if (!enabled) {
+                                                livePresence.clearPresence(session)
+                                                showToast("Live Listening Activity disabled & status cleared")
+                                            } else {
+                                                showToast("Live Listening Activity enabled")
+                                            }
+                                        }
+                                    },
+                                    onClearLiveStatus = {
+                                        scope.launch {
+                                            val ok = livePresence.clearPresence(session)
+                                            showToast(if (ok) "Removed your status from Kacpify Live" else "No active status to clear")
+                                        }
+                                    },
                                     onLogout = ::performLogout,
                                     onShowToast = ::showToast
                                 )
@@ -1222,11 +1296,14 @@ private fun KacpifyMainApp(
                 )
             }
 
-            // LAYER 4: In-Window Liquid Glass Modal Sheets
+            // LAYER 4: In-Window Liquid Glass Modal Sheets (above MiniPlayer & NavBar)
             CompositionLocalProvider(
                 LocalLiquidGlassBackdrop provides if (useRealBackdrop && !showNowPlaying) screenBackdrop else null,
-                LocalLiquidGlassComposite provides null
+                LocalLiquidGlassComposite provides null,
+                LocalInsideRootOverlayPortal provides true
             ) {
+                RootOverlayPortalHost(rootOverlayPortal)
+
                 if (showProfileDrawer) {
                     ProfileDrawerSheet(
                         session = session,
@@ -1459,6 +1536,64 @@ private fun KacpifyMainApp(
                             availableUpdate = null
                         }
                     )
+                }
+
+                if (!settings.liveListeningPromptHandled && session.isLoggedIn && availableUpdate == null && livePresence.isConfigured()) {
+                    LiquidGlassDialog(
+                        onDismiss = {
+                            scope.launch { container.settingsStore.dismissLiveListeningPrompt() }
+                        }
+                    ) {
+                        Text(
+                            text = "Live Listening Activity",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = SpotifyTextPrimary
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "Optionally share what you're listening to on Kacpify Live. If you choose to opt in, Kacpify shares:",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = SpotifyTextSecondary
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "• Your Spotify display name & profile photo\n• Current song, artist, album art & play/pause status\n• Up to 10 recently played tracks\n\nThis is completely optional — you can pause sharing or delete your status anytime in Settings → Spotify.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SpotifyTextPrimary.copy(alpha = 0.88f),
+                            lineHeight = 19.sp
+                        )
+                        Spacer(Modifier.height(18.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        container.settingsStore.dismissLiveListeningPrompt()
+                                        showToast("Listening activity kept private")
+                                    }
+                                }
+                            ) {
+                                Text("Keep Private", color = SpotifyTextSecondary, fontWeight = FontWeight.SemiBold)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        container.settingsStore.setShareLiveListening(true)
+                                        showToast("Live Listening Activity enabled")
+                                    }
+                                },
+                                shape = RoundedCornerShape(22.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = SpotifyPureBlack)
+                            ) {
+                                Text("Share Activity", fontWeight = FontWeight.ExtraBold)
+                            }
+                        }
+                    }
                 }
             }
         }

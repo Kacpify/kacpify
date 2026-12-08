@@ -16,11 +16,16 @@ android {
         targetSdk = 36
         val envVerCode = System.getenv("KACPIFY_VERSION_CODE")?.toIntOrNull()
         val envVerName = System.getenv("KACPIFY_VERSION_NAME")?.trim()?.removePrefix("v")?.takeIf { it.isNotBlank() }
-        versionCode = envVerCode ?: 2000
-        versionName = envVerName ?: "2.0.0"
+        versionCode = envVerCode ?: 2001
+        versionName = envVerName ?: "2.0.1"
 
         buildConfigField("String", "GITHUB_OWNER", "\"Kacpify\"")
         buildConfigField("String", "GITHUB_REPO", "\"kacpify\"")
+        buildConfigField(
+            "String",
+            "LIVE_PRESENCE_DB_URL",
+            "\"https://kacpify-live-default-rtdb.europe-west1.firebasedatabase.app\""
+        )
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

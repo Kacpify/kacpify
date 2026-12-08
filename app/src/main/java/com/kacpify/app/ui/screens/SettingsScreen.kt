@@ -161,6 +161,8 @@ fun SettingsScreen(
     onOpenEqualizer: () -> Unit = {},
     onCheckForUpdates: () -> Unit,
     onRerunSetup: () -> Unit,
+    onToggleLiveListening: (Boolean) -> Unit = {},
+    onClearLiveStatus: () -> Unit = {},
     onLogout: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
@@ -982,7 +984,7 @@ fun SettingsScreen(
             // ==================== 5. 100% SPOTIFY INTEGRATION & DIAGNOSTICS ====================
             if (sectionVisible(
                     SettingsTab.SPOTIFY,
-                    "spotify account sync interval wifi only playlists follows likes diagnostic spclient outbox migrate legacy local logout"
+                    "spotify account sync interval wifi only playlists follows likes diagnostic spclient outbox migrate legacy local logout live listening activity presence status share"
                 )
             ) {
                 item(key = "sec_spotify") {
@@ -1042,6 +1044,19 @@ fun SettingsScreen(
                         SettingsSwitchRow("Sync on Wi-Fi Only", "Skip automatic background Spotify polling on mobile data", settings.syncWifiOnly) { v ->
                             scope.launch { settingsStore.update { it.copy(syncWifiOnly = v) } }
                         }
+                        SettingsDivider()
+                        SettingsSwitchRow(
+                            title = "Share Live Listening Activity",
+                            subtitle = "Opt-in: share your current song, status & recent tracks on Kacpify Live",
+                            checked = settings.shareLiveListening,
+                            onCheckedChange = onToggleLiveListening
+                        )
+                        SettingsDivider()
+                        SettingsActionRow(
+                            title = "Clear My Live Listening Status",
+                            subtitle = "Immediately delete your live status from Firebase",
+                            onClick = onClearLiveStatus
+                        )
                         SettingsDivider()
                         SettingsActionRow(
                             title = "Migrate Legacy v1 Local Playlists to Spotify",
