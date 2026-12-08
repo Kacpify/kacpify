@@ -309,6 +309,7 @@ data class KacpifySettings(
     val lastUpdateCheckMs: Long = 0L,
     val shareLiveListening: Boolean = false,
     val liveListeningPromptHandled: Boolean = false,
+    val liveListeningConsentVersion: Int = 0,
 
     // --- UI Customization Studio (34+ real controls) ---
     val themeMode: AppThemeMode = AppThemeMode.LIQUID_GLASS,
@@ -574,10 +575,22 @@ class SettingsStore(private val context: Context) {
     suspend fun setPerformanceMode(mode: PerformanceMode) = update { it.copy(performanceMode = mode) }
     suspend fun setSkippedUpdateVersion(version: String) = update { it.copy(skippedUpdateVersion = version) }
     suspend fun setLastUpdateCheckMs(ts: Long) = update { it.copy(lastUpdateCheckMs = ts) }
-    suspend fun setShareLiveListening(enabled: Boolean) = update {
-        it.copy(shareLiveListening = enabled, liveListeningPromptHandled = true)
+    suspend fun setShareLiveListening(enabled: Boolean, consentVersion: Int = CURRENT_LIVE_CONSENT_VERSION) = update {
+        it.copy(
+            shareLiveListening = enabled,
+            liveListeningPromptHandled = true,
+            liveListeningConsentVersion = if (enabled) consentVersion else it.liveListeningConsentVersion
+        )
     }
-    suspend fun dismissLiveListeningPrompt() = update {
-        it.copy(liveListeningPromptHandled = true)
+    suspend fun dismissLiveListeningPrompt(consentVersion: Int = CURRENT_LIVE_CONSENT_VERSION) = update {
+        it.copy(
+            shareLiveListening = false,
+            liveListeningPromptHandled = true,
+            liveListeningConsentVersion = consentVersion
+        )
+    }
+
+    companion object {
+        const val CURRENT_LIVE_CONSENT_VERSION = 2
     }
 }

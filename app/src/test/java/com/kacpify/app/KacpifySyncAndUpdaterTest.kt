@@ -1,9 +1,11 @@
 package com.kacpify.app
 
 import com.google.gson.JsonParser
+import com.kacpify.app.data.live.LiveMusicProfileSnapshot
 import com.kacpify.app.data.live.LivePresencePayloadBuilder
 import com.kacpify.app.data.live.RecentPlayedSnapshot
 import com.kacpify.app.data.local.AppAccentColor
+import com.kacpify.app.data.local.SavedCollectionEntity
 import com.kacpify.app.data.local.AppFontStyle
 import com.kacpify.app.data.local.AppThemeMode
 import com.kacpify.app.data.local.EqPreset
@@ -738,6 +740,31 @@ class KacpifySyncAndUpdaterTest {
         val recents2 = LivePresencePayloadBuilder.appendRecentTrack(recents1, track, nowMs = 1_700_000_010_000L)
         assertEquals(1, recents2.size)
 
+        val profile = LiveMusicProfileSnapshot(
+            totalListeningMs = 5_400_000L, // 90 min
+            totalPlayCount = 42,
+            likedSongsCount = 128,
+            playlists = listOf(
+                SavedCollectionEntity(
+                    id = "sp_pl:pl123",
+                    title = "Night Drive",
+                    subtitle = "Playlist • Kacper",
+                    thumbnailUrl = "https://i.scdn.co/image/pl123",
+                    type = "PLAYLIST"
+                )
+            ),
+            followedArtists = listOf(
+                SavedCollectionEntity(
+                    id = "sp_art:art99",
+                    title = "M83",
+                    subtitle = "Artist",
+                    thumbnailUrl = "https://i.scdn.co/image/m83art",
+                    type = "ARTIST"
+                )
+            ),
+            topTracks = listOf(track)
+        )
+
         val raw = LivePresencePayloadBuilder.buildPayloadJson(
             uid = cleanKey,
             displayName = "Kacper",
@@ -748,9 +775,10 @@ class KacpifySyncAndUpdaterTest {
             durationMs = 243_960L,
             contextTitle = "Liked Songs",
             recentTracks = recents2,
-            appVersion = "2.0.1",
+            appVersion = "2.0.2",
             deviceLabel = "Xiaomi Redmi Note 9",
-            updatedAtMs = 1_700_000_010_000L
+            updatedAtMs = 1_700_000_010_000L,
+            musicProfile = profile
         )
         val json = JsonParser.parseString(raw).asJsonObject
         assertEquals("Kacper", json.get("displayName").asString)
@@ -759,5 +787,11 @@ class KacpifySyncAndUpdaterTest {
         assertEquals(1_700_000_010_000L, json.get("updatedAtMs").asLong)
         assertEquals("Midnight City", json.getAsJsonObject("track").get("title").asString)
         assertEquals(1, json.getAsJsonArray("recentTracks").size())
+        assertEquals(90L, json.getAsJsonObject("stats").get("totalListeningMinutes").asLong)
+        assertEquals(128, json.getAsJsonObject("stats").get("likedSongsCount").asInt)
+        assertEquals("Night Drive", json.getAsJsonArray("playlists").first().asJsonObject.get("title").asString)
+        assertEquals("pl123", json.getAsJsonArray("playlists").first().asJsonObject.get("spotifyId").asString)
+        assertEquals("M83", json.getAsJsonArray("followedArtists").first().asJsonObject.get("name").asString)
+        assertEquals(1, json.getAsJsonArray("topTracks").size())
     }
 }

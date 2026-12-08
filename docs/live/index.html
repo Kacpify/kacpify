@@ -41,7 +41,7 @@
         <div class="kicker">Owner Dashboard</div>
         <h1>Kacpify Live</h1>
         <p class="auth-sub">
-          Real-time listening board for opted-in Kacpify users. Sign in with your Firebase owner account to unlock live streaming.
+          Real-time music profile board for opted-in Kacpify listeners. Sign in with your Firebase owner account to unlock live streaming.
         </p>
 
         <div class="auth-tabs" role="tablist">
@@ -50,31 +50,7 @@
         </div>
 
         <form id="auth-form" autocomplete="on">
-          <label class="field">
-            <span>Firebase Realtime Database URL</span>
-            <input
-              type="url"
-              id="input-db-url"
-              value="https://kacpify-live-default-rtdb.europe-west1.firebasedatabase.app"
-              required
-              placeholder="https://your-project-default-rtdb.europe-west1.firebasedatabase.app"
-            />
-          </label>
-
           <div id="mode-email-fields">
-            <label class="field">
-              <span>Firebase Web API Key</span>
-              <input
-                type="text"
-                id="input-api-key"
-                placeholder="AIzaSy..."
-                autocomplete="off"
-              />
-              <small class="field-hint">
-                Don't see a Web API Key? In Firebase Console → <strong>Project Settings → General</strong> → click the <code>&lt;/&gt;</code> Web icon to add a web app (or refresh after enabling Auth), then copy <code>apiKey</code>. Saved only in this browser.
-              </small>
-            </label>
-
             <label class="field">
               <span>Owner Email</span>
               <input type="email" id="input-email" placeholder="you@example.com" autocomplete="username" />
@@ -84,6 +60,28 @@
               <span>Owner Password</span>
               <input type="password" id="input-password" placeholder="••••••••" autocomplete="current-password" />
             </label>
+
+            <details class="advanced-cfg">
+              <summary>Firebase project config (pre-filled)</summary>
+              <label class="field">
+                <span>Realtime Database URL</span>
+                <input
+                  type="url"
+                  id="input-db-url"
+                  value="https://kacpify-live-default-rtdb.europe-west1.firebasedatabase.app"
+                  required
+                />
+              </label>
+              <label class="field">
+                <span>Firebase Web API Key</span>
+                <input
+                  type="text"
+                  id="input-api-key"
+                  value="AIzaSyDwaaUvNxdapp_oJUmCn2xP-8sPlkaqXfs"
+                  autocomplete="off"
+                />
+              </label>
+            </details>
           </div>
 
           <div id="mode-token-fields" class="hidden">
@@ -91,7 +89,7 @@
               <span>Auth Token / Database Secret (optional)</span>
               <input type="password" id="input-token" placeholder="Paste ID token or Database Secret" autocomplete="off" />
               <small class="field-hint">
-                Use this if connecting via a Firebase Database Secret or custom token. Leave blank only if your DB rules allow public reads.
+                Use this if connecting via a Firebase Database Secret or custom token.
               </small>
             </label>
           </div>
@@ -139,7 +137,7 @@
           type="search"
           id="search-input"
           class="search-input"
-          placeholder="Search listener, song, artist, or device..."
+          placeholder="Search listener, song, artist, playlist, or device..."
           aria-label="Filter listeners"
         />
         <div class="filter-pills" role="group" aria-label="Status filter">
@@ -153,10 +151,21 @@
 
       <div class="empty-state hidden" id="empty-state">
         <h3>No opted-in listeners yet</h3>
-        <p>When someone opts in to <strong>Live Listening Activity</strong> in Kacpify v2.0.1+ and plays a song, they appear here automatically in real time.</p>
+        <p>When someone opts in to <strong>Live Music Profile &amp; Activity</strong> in Kacpify and plays a song, click their card here to inspect their live playback, playlists, top tracks, and history.</p>
       </div>
     </section>
   </main>
+
+  <!-- Clickable Listener Profile Slide-Over Drawer -->
+  <div class="drawer-backdrop hidden" id="drawer-backdrop" aria-hidden="true">
+    <aside class="profile-drawer" id="profile-drawer" role="dialog" aria-modal="true" aria-label="Listener Music Profile">
+      <div class="drawer-top">
+        <span class="kicker" style="margin-bottom: 0;">Listener Music Profile</span>
+        <button type="button" class="drawer-close" id="drawer-close" aria-label="Close profile">×</button>
+      </div>
+      <div class="drawer-body" id="drawer-body"></div>
+    </aside>
+  </div>
 
   <script src="live.js" defer></script>
 </body>

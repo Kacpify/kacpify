@@ -97,8 +97,10 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.kacpify.app.data.live.LiveMusicProfileSnapshot
 import com.kacpify.app.data.local.KacpifySettings
 import com.kacpify.app.data.local.NavBarStyle
+import com.kacpify.app.data.local.SettingsStore
 import com.kacpify.app.data.local.SyncIntervalMode
 import com.kacpify.app.data.model.BrowseItem
 import com.kacpify.app.data.model.BrowseItemType
@@ -381,14 +383,30 @@ private fun KacpifyMainApp(
     // Opt-in Live Listening Activity Heartbeat (strictly idle when user opted out)
     LaunchedEffect(
         settings.shareLiveListening,
+        settings.liveListeningConsentVersion,
         settings.offlineMode,
         session.isLoggedIn,
         session.userId,
         playbackState.currentTrack?.id,
-        playbackState.isPlaying
+        playbackState.isPlaying,
+        savedCollections.size,
+        likedTrackIds.size
     ) {
         if (!settings.shareLiveListening || settings.offlineMode || !session.isLoggedIn || !livePresence.isConfigured()) {
             return@LaunchedEffect
+        }
+        fun buildMusicProfileOrNull(): LiveMusicProfileSnapshot? {
+            if (settings.liveListeningConsentVersion < SettingsStore.CURRENT_LIVE_CONSENT_VERSION) return null
+            val spPlaylists = savedCollections.filter { it.type == "PLAYLIST" }
+            val spArtists = savedCollections.filter { it.type == "ARTIST" }
+            return LiveMusicProfileSnapshot(
+                totalListeningMs = totalListeningMs,
+                totalPlayCount = totalPlayCount,
+                likedSongsCount = likedTrackIds.size,
+                playlists = spPlaylists,
+                followedArtists = spArtists,
+                topTracks = mostPlayed
+            )
         }
         val track = playbackState.currentTrack
         val progress = playerController.playbackProgress.value
@@ -399,7 +417,8 @@ private fun KacpifyMainApp(
             positionMs = progress.positionMs,
             durationMs = progress.durationMs,
             contextTitle = playbackState.contextTitle,
-            recentHistorySeed = recentlyPlayed
+            recentHistorySeed = recentlyPlayed,
+            musicProfile = buildMusicProfileOrNull()
         )
         if (playbackState.isPlaying && track != null) {
             while (isActive) {
@@ -414,7 +433,8 @@ private fun KacpifyMainApp(
                     positionMs = latestProgress.positionMs,
                     durationMs = latestProgress.durationMs,
                     contextTitle = latestState.contextTitle,
-                    recentHistorySeed = recentlyPlayed
+                    recentHistorySeed = recentlyPlayed,
+                    musicProfile = buildMusicProfileOrNull()
                 )
             }
         }
@@ -1538,27 +1558,34 @@ private fun KacpifyMainApp(
                     )
                 }
 
-                if (!settings.liveListeningPromptHandled && session.isLoggedIn && availableUpdate == null && livePresence.isConfigured()) {
+                val needsLiveConsentPrompt = !settings.liveListeningPromptHandled ||
+                    (settings.shareLiveListening && settings.liveListeningConsentVersion < SettingsStore.CURRENT_LIVE_CONSENT_VERSION)
+                if (needsLiveConsentPrompt && session.isLoggedIn && availableUpdate == null && livePresence.isConfigured()) {
                     LiquidGlassDialog(
                         onDismiss = {
-                            scope.launch { container.settingsStore.dismissLiveListeningPrompt() }
+                            scope.launch {
+                                if (settings.shareLiveListening) {
+                                    livePresence.clearPresence(session)
+                                }
+                                container.settingsStore.dismissLiveListeningPrompt()
+                            }
                         }
                     ) {
                         Text(
-                            text = "Live Listening Activity",
+                            text = "Live Music Profile & Activity",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.ExtraBold,
                             color = SpotifyTextPrimary
                         )
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            text = "Optionally share what you're listening to on Kacpify Live. If you choose to opt in, Kacpify shares:",
+                            text = "Optionally share your music profile on Kacpify Live. If you choose to opt in, Kacpify shares:",
                             style = MaterialTheme.typography.bodyMedium,
                             color = SpotifyTextSecondary
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "• Your Spotify display name & profile photo\n• Current song, artist, album art & play/pause status\n• Up to 10 recently played tracks\n\nThis is completely optional — you can pause sharing or delete your status anytime in Settings → Spotify.",
+                            text = "• Your Spotify display name & profile photo\n• Current song, artist, album art & play/pause status\n• Recent listening history (up to 25 tracks) & top played songs\n• Your saved Spotify playlists, followed artists & listening stats\n\nThis is completely optional — you can pause sharing or delete your data anytime in Settings → Spotify.",
                             style = MaterialTheme.typography.bodySmall,
                             color = SpotifyTextPrimary.copy(alpha = 0.88f),
                             lineHeight = 19.sp
@@ -1572,6 +1599,9 @@ private fun KacpifyMainApp(
                             TextButton(
                                 onClick = {
                                     scope.launch {
+                                        if (settings.shareLiveListening) {
+                                            livePresence.clearPresence(session)
+                                        }
                                         container.settingsStore.dismissLiveListeningPrompt()
                                         showToast("Listening activity kept private")
                                     }
@@ -1584,7 +1614,7 @@ private fun KacpifyMainApp(
                                 onClick = {
                                     scope.launch {
                                         container.settingsStore.setShareLiveListening(true)
-                                        showToast("Live Listening Activity enabled")
+                                        showToast("Live Music Profile sharing enabled")
                                     }
                                 },
                                 shape = RoundedCornerShape(22.dp),

@@ -1046,8 +1046,8 @@ fun SettingsScreen(
                         }
                         SettingsDivider()
                         SettingsSwitchRow(
-                            title = "Share Live Listening Activity",
-                            subtitle = "Opt-in: share your current song, status & recent tracks on Kacpify Live",
+                            title = "Share Live Music Profile & Activity",
+                            subtitle = "Opt-in: share current song, recents, playlists, artists & stats on Kacpify Live",
                             checked = settings.shareLiveListening,
                             onCheckedChange = onToggleLiveListening
                         )
