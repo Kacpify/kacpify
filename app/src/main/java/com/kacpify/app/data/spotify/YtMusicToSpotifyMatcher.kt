@@ -43,8 +43,9 @@ class YtMusicToSpotifyMatcher(
 
             val targetTitleClean = cleanTitle(target.title)
             val targetTitleNorm = normalize(targetTitleClean)
-            val targetArtistNorm = normalize(target.artist)
-            val targetArtistTokens = target.artist
+            val cleanedArtist = cleanArtist(target.artist)
+            val targetArtistNorm = normalize(cleanedArtist)
+            val targetArtistTokens = cleanedArtist
                 .split(",", "&", "feat.", "ft.", "x", "•")
                 .map { normalize(it) }
                 .filter { it.length >= 2 }
@@ -121,9 +122,19 @@ class YtMusicToSpotifyMatcher(
         private fun cleanTitle(title: String): String {
             return title
                 .replace(Regex("""\s*[\(\[]\s*(?:Official\s+)?(?:Audio|Video|Music Video|Lyric Video|Lyrics|Explicit|Clean|HD|4K)\s*[\)\]]""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\s*[\(\[]\s*(?:feat\.?|ft\.?|with)\s+[^\)\]]+[\)\]]""", RegexOption.IGNORE_CASE), "")
                 .replace(Regex("""\s*-\s*(?:Remaster(?:ed)?(?:\s+\d{4})?|Single Version|Album Version|Radio Edit).*$""", RegexOption.IGNORE_CASE), "")
                 .trim()
                 .ifBlank { title }
+        }
+
+        private fun cleanArtist(artist: String): String {
+            return artist
+                .replace(Regex("""\s*-\s*Topic\b""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""VEVO\b""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\s+Official\b""", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .ifBlank { artist }
         }
 
         private fun normalize(input: String): String {
@@ -156,15 +167,21 @@ class YtMusicToSpotifyMatcher(
             if (!spId.isNullOrBlank()) return@withContext match.toTrack()
         }
 
-        // 2. Search Spotify via Pathfinder (zero v1 rate limit) then Web API fallback
-        val primaryArtist = track.artist.split(",", "&", "feat.", "ft.").firstOrNull()?.trim().orEmpty()
-        val query = "${cleanTitle(track.title)} $primaryArtist".trim()
-        if (query.isBlank()) return@withContext null
+        // 2. Search Spotify via live Pathfinder `searchTracks` (zero v1 rate limit) then Web API fallback
+        val cleanedTitle = cleanTitle(track.title)
+        val primaryArtist = cleanArtist(track.artist).split(",", "&", "feat.", "ft.", "•").firstOrNull()?.trim().orEmpty()
+        val queries = listOfNotNull(
+            "$cleanedTitle $primaryArtist".trim().takeIf { it.isNotBlank() },
+            cleanedTitle.takeIf { it.isNotBlank() && it != "$cleanedTitle $primaryArtist".trim() }
+        ).distinct()
 
-        val pathfinderCandidates = pathfinder.searchTracks(query, limit = 8)
-        pickBestSpotifyCandidate(track, pathfinderCandidates)?.let { return@withContext it }
+        for (query in queries) {
+            val pathfinderCandidates = pathfinder.searchTracks(query, limit = 10)
+            pickBestSpotifyCandidate(track, pathfinderCandidates)?.let { return@withContext it }
 
-        val v1Candidates = spotifyApi.searchTracks(query, limit = 6)
-        pickBestSpotifyCandidate(track, v1Candidates)
+            val v1Candidates = spotifyApi.searchTracks(query, limit = 6)
+            pickBestSpotifyCandidate(track, v1Candidates)?.let { return@withContext it }
+        }
+        null
     }
 }

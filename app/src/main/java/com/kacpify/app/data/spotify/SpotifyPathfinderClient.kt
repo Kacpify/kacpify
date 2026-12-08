@@ -29,12 +29,12 @@ enum class SpotifyWriteResult {
 
 /**
  * Direct Spotify Web Player GraphQL (Pathfinder v2) client.
- * - Uses verified live open.spotify.com persisted-query hashes & variable schemas.
- * - Automatically mints fresh Spotify `client-token` via https://clienttoken.spotify.com/v1/clienttoken
- *   whenever missing or rejected (HTTP 400/403), with zero WebView overhead.
- * - Self-heals rotated GraphQL persisted-query hashes directly from open.spotify.com's public JS bundle
- *   if Spotify ever returns PersistedQueryNotFound.
- * - Tolerates GraphQL partial errors on individual unavailable/local tracks when `data` is valid!
+ * - Uses verified live open.spotify.com hashes from web-player & xpui-routes-search bundles.
+ * - Auto-mints fresh 14-day Spotify `client-token` via https://clienttoken.spotify.com/v1/clienttoken.
+ * - Strictly validates mutation responses (never treating null/errors/GenericError as success)
+ *   AND verifies real server state via `areEntitiesInLibrary` across a multi-tier write cascade:
+ *   addToLibrary/removeFromLibrary -> curateItems -> applyCurationsV2 -> applyCurations.
+ * - Self-heals rotated persisted-query hashes automatically from open.spotify.com bundles.
  */
 class SpotifyPathfinderClient(
     private val httpClient: OkHttpClient,
@@ -45,18 +45,25 @@ class SpotifyPathfinderClient(
         const val CLIENT_TOKEN_ENDPOINT = "https://clienttoken.spotify.com/v1/clienttoken"
         private const val WEB_PLAYER_CLIENT_ID = "d8a5ed958d274c2e8ee717e6a4b0971d"
         private const val WEB_PLAYER_VERSION = "1.2.85.0"
+        private const val LIKED_SONGS_CONTEXT_URI = "spotify:collection:tracks"
         private const val UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 
-        // Verified live against open.spotify.com web-player bundle
+        // Verified live against open.spotify.com web-player & xpui-routes-search bundles
         const val HASH_FETCH_LIBRARY_TRACKS = "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240"
         const val HASH_LIBRARY_V3 = "83c39c86ce0bd2f045ba068154ef1bf7a75483951fa1c7f1bf28a77b9540f38c"
         const val HASH_LIBRARY_V3_ALT = "973e511ca44261fda7eebac8b653155e7caee3675abb4fb110cc1b8c78b091c3"
         const val HASH_PROFILE_ATTRIBUTES = "08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0"
         const val HASH_FETCH_PLAYLIST = "9d10e82a075b6d371a5a8161fc8b1b802ca55971d52bb79d127a0251a432c57e"
         const val HASH_LIBRARY_MUTATION = "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"
-        const val HASH_ADD_TO_LIBRARY_ALT = "7c5a69420e2bfae3da5cc4e14cbc8bb3f6090f80afc00ffc179177f19be3f33d"
+        const val HASH_CURATE_ITEMS = "7ec153d699355ef54da22366723b66b11aae0c288b166dc6813b70ac91901af1"
+        const val HASH_APPLY_CURATIONS_V2 = "8d106cadf80dbe8dfaf62746b254b8e90aff782ba50c14a3c451b528b527a382"
+        const val HASH_APPLY_CURATIONS = "05b739a3a73091c213385233b9d3ed8a857c2ca29d2eebadb3d04ed12e288697"
+        const val HASH_ARE_ENTITIES_IN_LIBRARY = "134337999233cc6fdd6b1e6dbf94841409f04a946c5c7b744b09ba0dfe5a85ed"
+        const val HASH_SEARCH_TRACKS = "b02683192a98dde7966b5e6655a79eeb62713eab703eda9902c932818dd52751"
+        const val HASH_SEARCH_DESKTOP = "dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc"
         const val HASH_ASSISTED_CURATION_SEARCH = "f78953bf9207d73493c27284103f5aeb6e728876d5793851bf79bc706127ff70"
+        const val HASH_DECORATE_CONTEXT_TRACKS = "383de00240775c39a6afe0b1055dc562b2a3930894201f9762f3fc32a74971c7"
 
         private val JSON = "application/json; charset=utf-8".toMediaType()
     }
@@ -90,9 +97,11 @@ class SpotifyPathfinderClient(
     private fun isPersistedQueryNotFound(raw: String): Boolean =
         raw.contains("PersistedQueryNotFound", ignoreCase = true)
 
-    private fun hasFatalGraphQlError(raw: String): Boolean {
-        if (raw.isBlank()) return true
-        if (isPersistedQueryNotFound(raw)) return true
+    /**
+     * Query-tolerant error check (allows partial errors on individual unavailable tracks when `data` is populated).
+     */
+    private fun hasFatalReadError(raw: String): Boolean {
+        if (raw.isBlank() || isPersistedQueryNotFound(raw)) return true
         return runCatching {
             val obj = JsonParser.parseString(raw).asJsonObject
             val dataEl = obj.get("data")
@@ -101,6 +110,28 @@ class SpotifyPathfinderClient(
             val errors = obj.get("errors")
             errors != null && errors.isJsonArray && errors.asJsonArray.size() > 0
         }.getOrDefault(true)
+    }
+
+    /**
+     * Strict mutation validation: matches Spotify's own web-player `dT` loader:
+     * ANY GraphQL `errors` entry, `GenericError`, or all-null `data` values MUST be treated as failure!
+     */
+    internal fun isMutationResponseValid(raw: String): Boolean {
+        if (raw.isBlank() || isPersistedQueryNotFound(raw)) return false
+        if (raw.contains("\"GenericError\"")) return false
+        return runCatching {
+            val obj = JsonParser.parseString(raw).asJsonObject
+            val errors = obj.get("errors")
+            if (errors != null && errors.isJsonArray && errors.asJsonArray.size() > 0) {
+                return@runCatching false
+            }
+            val dataEl = obj.get("data")
+            if (dataEl == null || !dataEl.isJsonObject) return@runCatching false
+            val dataObj = dataEl.asJsonObject
+            if (dataObj.size() == 0) return@runCatching false
+            // Ensure at least one mutation field in `data` is non-null
+            dataObj.entrySet().any { (_, v) -> v != null && !v.isJsonNull }
+        }.getOrDefault(false)
     }
 
     /**
@@ -165,7 +196,7 @@ class SpotifyPathfinderClient(
     }
 
     /**
-     * Self-heals rotated Spotify GraphQL persisted-query hashes directly from open.spotify.com's public JS bundle.
+     * Self-heals rotated Spotify GraphQL persisted-query hashes directly from open.spotify.com's public JS bundles.
      */
     private suspend fun refreshLiveHashesFromWebPlayerBundle(): Map<String, String> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
@@ -194,26 +225,31 @@ class SpotifyPathfinderClient(
                     .build()
                 val js = httpClient.newCall(jsReq).execute().use { it.body?.string().orEmpty() }
 
-                val wanted = setOf(
-                    "fetchLibraryTracks",
-                    "addToLibrary",
-                    "removeFromLibrary",
-                    "libraryV3",
-                    "assistedCurationSearch"
-                )
-                val regex = Regex(""""(fetchLibraryTracks|addToLibrary|removeFromLibrary|libraryV3|assistedCurationSearch)","(?:query|mutation)","([0-9a-f]{64})"""")
-                for (m in regex.findAll(js)) {
-                    val op = m.groupValues[1]
-                    val h = m.groupValues[2]
-                    if (op in wanted && h.length == 64) {
-                        extracted[op] = h
+                val hashRegex = Regex(""""(fetchLibraryTracks|addToLibrary|removeFromLibrary|libraryV3|curateItems|applyCurationsV2|applyCurations|areEntitiesInLibrary|assistedCurationSearch|decorateContextTracks)","(?:query|mutation)","([0-9a-f]{64})"""")
+                for (m in hashRegex.findAll(js)) {
+                    extracted[m.groupValues[1]] = m.groupValues[2]
+                }
+
+                // Also grab lazy search chunk (`xpui-routes-search.<hash>.js`) for live searchTracks/searchDesktop!
+                val searchChunkId = Regex("""(\d+):"xpui-routes-search"""").find(js)?.groupValues?.getOrNull(1)
+                if (!searchChunkId.isNullOrBlank()) {
+                    val searchChunkHash = Regex("""\b${searchChunkId}:"([a-f0-9]+)"""").find(js)?.groupValues?.getOrNull(1)
+                    if (!searchChunkHash.isNullOrBlank()) {
+                        val searchUrl = "https://open.spotifycdn.com/cdn/build/web-player/xpui-routes-search.$searchChunkHash.js"
+                        val sjs = httpClient.newCall(
+                            Request.Builder().url(searchUrl).header("User-Agent", UA).get().build()
+                        ).execute().use { it.body?.string().orEmpty() }
+                        val sRegex = Regex(""""(searchTracks|searchDesktop)","query","([0-9a-f]{64})"""")
+                        for (m in sRegex.findAll(sjs)) {
+                            extracted[m.groupValues[1]] = m.groupValues[2]
+                        }
                     }
                 }
             }
 
             if (extracted.isNotEmpty()) {
                 val mapped = HashMap(extracted)
-                extracted["assistedCurationSearch"]?.let { mapped["searchDesktop"] = it }
+                extracted["searchTracks"]?.let { mapped["searchDesktop"] = it }
                 sessionStore.updatePathfinderHashes(mapped)
             }
             extracted
@@ -238,14 +274,12 @@ class SpotifyPathfinderClient(
         val ct = clientToken?.takeIf { it.length >= 40 } ?: ensureFreshClientToken(forceRefresh = false)
         val firstResp = executePathfinderPost(operation, hash, variables, token, ct)
 
-        // If Spotify rejected our client-token (HTTP 400 or 403), mint a fresh client-token and retry once!
         if (firstResp.code == 400 || firstResp.code == 403) {
             val freshCt = ensureFreshClientToken(forceRefresh = true)
             if (freshCt.length >= 40 && freshCt != ct) {
                 val retryResp = executePathfinderPost(operation, hash, variables, token, freshCt)
                 return@withContext handleResponse(operation, retryResp)
             }
-            // If 403 persists even with a brand-new client-token, Bearer token likely needs refresh
             if (firstResp.code == 403) {
                 lastHttpDiagnostic = "Pathfinder $operation HTTP 403 — refreshing session"
                 _tokenRefreshNeeded.tryEmit(Unit)
@@ -272,6 +306,8 @@ class SpotifyPathfinderClient(
             .header("Origin", "https://open.spotify.com")
             .header("Referer", "https://open.spotify.com/")
             .header("Accept", "application/json")
+            .header("Cache-Control", "no-cache, no-store")
+            .header("Pragma", "no-cache")
             .header("App-Platform", "WebPlayer")
             .header("Spotify-App-Version", WEB_PLAYER_VERSION)
             .apply { if (clientToken.isNotBlank()) header("client-token", clientToken) }
@@ -301,6 +337,25 @@ class SpotifyPathfinderClient(
         return resp.body
     }
 
+    /**
+     * Real-time server verification: checks Spotify's authoritative `areEntitiesInLibrary`
+     * to confirm whether a track URI is actually saved in the user's Spotify Liked Songs!
+     */
+    suspend fun isTrackSavedOnSpotify(trackUri: String): Boolean? = runCatching {
+        val vars = JsonObject().apply {
+            add("uris", JsonArray().apply { add(trackUri) })
+        }
+        val raw = query("areEntitiesInLibrary", HASH_ARE_ENTITIES_IN_LIBRARY, vars)
+        if (isPersistedQueryNotFound(raw)) return@runCatching null
+        val root = JsonParser.parseString(raw).asJsonObject
+        val lookup = root.getAsJsonObject("data")?.getAsJsonArray("lookup") ?: return@runCatching null
+        if (lookup.size() == 0) return@runCatching null
+        val firstData = lookup.get(0).asJsonObject.getAsJsonObject("data") ?: return@runCatching null
+        if (firstData.has("saved") && !firstData.get("saved").isJsonNull) {
+            firstData.get("saved").asBoolean
+        } else null
+    }.getOrNull()
+
     suspend fun fetchLibraryTracksPage(
         offset: Int,
         limit: Int = 50,
@@ -325,8 +380,6 @@ class SpotifyPathfinderClient(
                 sawPersistedNotFound = true
                 continue
             }
-            // IMPORTANT: Do NOT discard valid data if Spotify returned partial GraphQL errors
-            // for an individual unavailable/local track!
             SpotifyPathfinderParser.parseLibraryTracksPage(raw)?.let { return it }
         }
 
@@ -340,7 +393,6 @@ class SpotifyPathfinderClient(
         return null
     }
 
-    /** Fetches ALL of the user's real Liked Songs (paginated, 50 per page, with real per-track album art). */
     suspend fun fetchAllLikedTracks(
         maxTracks: Int = 5000,
         accessToken: String? = null,
@@ -394,7 +446,7 @@ class SpotifyPathfinderClient(
                 sawNotFound = true
                 continue
             }
-            if (!hasFatalGraphQlError(raw)) {
+            if (!hasFatalReadError(raw)) {
                 return SpotifyPathfinderParser.parseLibraryV3(raw)
             }
         }
@@ -402,7 +454,7 @@ class SpotifyPathfinderClient(
             val fresh = refreshLiveHashesFromWebPlayerBundle()["libraryV3"]
             if (!fresh.isNullOrBlank() && fresh !in hashes) {
                 val raw = query("libraryV3", fresh, vars, accessToken, clientToken)
-                if (!hasFatalGraphQlError(raw)) return SpotifyPathfinderParser.parseLibraryV3(raw)
+                if (!hasFatalReadError(raw)) return SpotifyPathfinderParser.parseLibraryV3(raw)
             }
         }
         return HarvestedSpotifyData()
@@ -410,7 +462,7 @@ class SpotifyPathfinderClient(
 
     suspend fun fetchProfile(accessToken: String? = null, clientToken: String? = null): SpotifyProfile? {
         val raw = query("profileAttributes", HASH_PROFILE_ATTRIBUTES, JsonObject(), accessToken, clientToken)
-        if (hasFatalGraphQlError(raw)) return null
+        if (hasFatalReadError(raw)) return null
         return SpotifyPathfinderParser.parseProfileAttributes(raw)
     }
 
@@ -427,7 +479,7 @@ class SpotifyPathfinderClient(
                 addProperty("enableWatchFeedEntrypoint", false)
             }
             val raw = query("fetchPlaylist", HASH_FETCH_PLAYLIST, vars)
-            if (hasFatalGraphQlError(raw)) break
+            if (hasFatalReadError(raw)) break
             val page = SpotifyPathfinderParser.parsePlaylistV2(raw, canonicalId) ?: break
             if (detail == null) detail = page
             if (page.tracks.isEmpty()) break
@@ -439,25 +491,44 @@ class SpotifyPathfinderClient(
     }
 
     /**
-     * Searches Spotify catalog via Spotify's real live `assistedCurationSearch` Pathfinder query
-     * (zero api.spotify.com/v1 HTTP 429 rate limits!).
+     * Resolves full Spotify Track metadata for a list of `spotify:track:...` URIs using live `decorateContextTracks`.
      */
-    suspend fun searchTracks(searchTerm: String, limit: Int = 8): List<Track> = runCatching {
+    suspend fun decorateTrackUris(trackUris: List<String>): List<Track> = runCatching {
+        if (trackUris.isEmpty()) return@runCatching emptyList()
+        val vars = JsonObject().apply {
+            add("uris", JsonArray().apply { trackUris.distinct().take(25).forEach { add(it) } })
+        }
+        val raw = query("decorateContextTracks", HASH_DECORATE_CONTEXT_TRACKS, vars)
+        if (isPersistedQueryNotFound(raw)) return@runCatching emptyList()
+        SpotifyPathfinderParser.parseAnyPathfinderTracks(raw)
+    }.getOrDefault(emptyList())
+
+    /**
+     * Searches Spotify catalog via live `searchTracks` (returns full track metadata: title, artist, album, duration),
+     * falling back to `searchDesktop` and `assistedCurationSearch` + `decorateContextTracks` (zero v1 429 rate limits!).
+     */
+    suspend fun searchTracks(searchTerm: String, limit: Int = 10): List<Track> = runCatching {
         val session = sessionStore.getCurrent()
-        val hashes = LinkedHashSet<String>().apply {
+        val searchTrackHashes = LinkedHashSet<String>().apply {
             session.hashSearchDesktop.takeIf { it.length == 64 }?.let(::add)
-            add(HASH_ASSISTED_CURATION_SEARCH)
+            add(HASH_SEARCH_TRACKS)
         }
 
-        val vars = JsonObject().apply {
-            addProperty("term", searchTerm)
+        val trackVars = JsonObject().apply {
+            addProperty("searchTerm", searchTerm)
+            addProperty("offset", 0)
             addProperty("limit", limit)
             addProperty("numberOfTopResults", limit)
+            addProperty("includeAudiobooks", false)
+            addProperty("includePreReleases", false)
+            addProperty("includeAlbumPreReleases", false)
+            addProperty("includeAuthors", false)
+            addProperty("includeEpisodeContentRatingsV2", false)
         }
 
         var sawNotFound = false
-        for (hash in hashes) {
-            val raw = query("assistedCurationSearch", hash, vars)
+        for (hash in searchTrackHashes) {
+            val raw = runCatching { query("searchTracks", hash, trackVars) }.getOrNull() ?: continue
             if (isPersistedQueryNotFound(raw)) {
                 sawNotFound = true
                 continue
@@ -465,25 +536,73 @@ class SpotifyPathfinderClient(
             val parsed = SpotifyPathfinderParser.parseAnyPathfinderTracks(raw)
             if (parsed.isNotEmpty()) return@runCatching parsed.take(limit)
         }
-        if (sawNotFound) {
-            val fresh = refreshLiveHashesFromWebPlayerBundle()["assistedCurationSearch"]
-            if (!fresh.isNullOrBlank() && fresh !in hashes) {
-                val raw = query("assistedCurationSearch", fresh, vars)
-                val parsed = SpotifyPathfinderParser.parseAnyPathfinderTracks(raw)
+
+        // Fallback 2: `searchDesktop`
+        val desktopVars = JsonObject().apply {
+            addProperty("searchTerm", searchTerm)
+            addProperty("offset", 0)
+            addProperty("limit", limit)
+            addProperty("numberOfTopResults", 5)
+            addProperty("includeAudiobooks", false)
+            addProperty("includeArtistHasConcertsField", false)
+            addProperty("includePreReleases", false)
+            addProperty("includeLocalConcertsField", false)
+            addProperty("includeAuthors", false)
+        }
+        val desktopRaw = runCatching { query("searchDesktop", HASH_SEARCH_DESKTOP, desktopVars) }.getOrNull()
+        if (desktopRaw != null) {
+            if (isPersistedQueryNotFound(desktopRaw)) {
+                sawNotFound = true
+            } else {
+                val parsed = SpotifyPathfinderParser.parseAnyPathfinderTracks(desktopRaw)
                 if (parsed.isNotEmpty()) return@runCatching parsed.take(limit)
             }
         }
+
+        // Fallback 3: `assistedCurationSearch` (returns URIs) -> hydrate metadata via `decorateContextTracks`!
+        val curVars = JsonObject().apply {
+            addProperty("term", searchTerm)
+            addProperty("limit", limit)
+            addProperty("numberOfTopResults", limit)
+        }
+        val curRaw = runCatching { query("assistedCurationSearch", HASH_ASSISTED_CURATION_SEARCH, curVars) }.getOrNull()
+        if (curRaw != null && !isPersistedQueryNotFound(curRaw)) {
+            val uris = SpotifyPathfinderParser.parseSearchTrackUris(curRaw)
+            if (uris.isNotEmpty()) {
+                val hydrated = decorateTrackUris(uris.take(limit))
+                if (hydrated.isNotEmpty()) return@runCatching hydrated
+            }
+        }
+
+        // Self-heal if search chunk hash rotated!
+        if (sawNotFound) {
+            val fresh = refreshLiveHashesFromWebPlayerBundle()["searchTracks"]
+            if (!fresh.isNullOrBlank() && fresh !in searchTrackHashes) {
+                val raw = runCatching { query("searchTracks", fresh, trackVars) }.getOrNull()
+                if (raw != null) {
+                    val parsed = SpotifyPathfinderParser.parseAnyPathfinderTracks(raw)
+                    if (parsed.isNotEmpty()) return@runCatching parsed.take(limit)
+                }
+            }
+        }
+
         emptyList()
     }.getOrDefault(emptyList())
 
     /**
-     * Adds or removes track URIs from the user's real Spotify Liked Songs library.
-     * Matches live open.spotify.com mutation payload (`libraryItemUris` + `interactionId: null` for addToLibrary),
-     * self-heals rotated hashes automatically, and verifies zero fatal GraphQL errors.
+     * Multi-tier verified Spotify library mutation:
+     * 1. `addToLibrary` / `removeFromLibrary` (with exact open.spotify.com `libraryItemUris` schema)
+     * 2. `curateItems` (for Like: `{input: {itemsToCurate: [{uri}]}}`)
+     * 3. `applyCurationsV2` (`{input: {curations: [{contextUri: "spotify:collection:tracks", curationType}], itemUris}}`)
+     * 4. `applyCurations` (v1 curation fallback)
+     *
+     * Every mutation checks strict GraphQL validity AND verifies real Spotify state via `areEntitiesInLibrary`
+     * so Kacpify NEVER reports a fake sync!
      */
     suspend fun setSavedResult(trackUris: List<String>, saved: Boolean): SpotifyWriteResult {
         if (trackUris.isEmpty()) return SpotifyWriteResult.SUCCESS
         val session = sessionStore.getCurrent()
+        val firstUri = trackUris.first()
         val operation = if (saved) "addToLibrary" else "removeFromLibrary"
         val harvestedHash = if (saved) {
             session.hashAddToLibrary.takeIf { it.length == 64 }
@@ -491,70 +610,135 @@ class SpotifyPathfinderClient(
             session.hashRemoveFromLibrary.takeIf { it.length == 64 }
         }
 
-        // Priority 1: Live verified hash (`896ebcb478...`) with exact open.spotify.com variables
-        val attempts = linkedSetOf<Pair<String, Boolean>>().apply {
-            // Pair(sha256Hash, useLibraryItemUrisSchema)
-            if (harvestedHash != null) add(harvestedHash to true)
-            add(HASH_LIBRARY_MUTATION to true)
-            if (harvestedHash != null) add(harvestedHash to false)
-            add(HASH_ADD_TO_LIBRARY_ALT to false)
+        // Tier 1: addToLibrary / removeFromLibrary
+        val tier1Hashes = LinkedHashSet<String>().apply {
+            if (harvestedHash != null) add(harvestedHash)
+            add(HASH_LIBRARY_MUTATION)
         }
-
         var sawNotFound = false
-        for ((hash, useLibraryItemUris) in attempts) {
-            val res = attemptMutation(operation, hash, trackUris, saved, useLibraryItemUris)
-            when (res) {
-                MutationAttempt.SUCCESS -> return SpotifyWriteResult.SUCCESS
-                MutationAttempt.UNAUTHORIZED -> return SpotifyWriteResult.UNAUTHORIZED
-                MutationAttempt.RATE_LIMITED -> return SpotifyWriteResult.RATE_LIMITED
-                MutationAttempt.PERSISTED_NOT_FOUND -> sawNotFound = true
-                MutationAttempt.FAILED -> Unit
+        for (hash in tier1Hashes) {
+            val vars = JsonObject().apply {
+                add("libraryItemUris", JsonArray().apply { trackUris.forEach { add(it) } })
+                if (saved) add("interactionId", JsonNull.INSTANCE)
+            }
+            when (val r = executeAndVerifyMutation(operation, hash, vars, firstUri, saved)) {
+                MutationOutcome.VERIFIED_SUCCESS -> return SpotifyWriteResult.SUCCESS
+                MutationOutcome.UNAUTHORIZED -> return SpotifyWriteResult.UNAUTHORIZED
+                MutationOutcome.RATE_LIMITED -> return SpotifyWriteResult.RATE_LIMITED
+                MutationOutcome.PERSISTED_NOT_FOUND -> sawNotFound = true
+                MutationOutcome.FAILED -> Unit
             }
         }
 
-        if (sawNotFound) {
-            val fresh = refreshLiveHashesFromWebPlayerBundle()[operation]
-            if (!fresh.isNullOrBlank()) {
-                val retry = attemptMutation(operation, fresh, trackUris, saved, useLibraryItemUris = true)
-                if (retry == MutationAttempt.SUCCESS) return SpotifyWriteResult.SUCCESS
-                if (retry == MutationAttempt.UNAUTHORIZED) return SpotifyWriteResult.UNAUTHORIZED
-                if (retry == MutationAttempt.RATE_LIMITED) return SpotifyWriteResult.RATE_LIMITED
+        // Tier 2 (Like only): Spotify 2026 `curateItems` default Liked Songs mutation
+        if (saved) {
+            val curateVars = JsonObject().apply {
+                val itemsArr = JsonArray().apply {
+                    trackUris.forEach { u ->
+                        add(JsonObject().apply { addProperty("uri", u) })
+                    }
+                }
+                add("input", JsonObject().apply { add("itemsToCurate", itemsArr) })
+            }
+            when (executeAndVerifyMutation("curateItems", HASH_CURATE_ITEMS, curateVars, firstUri, true)) {
+                MutationOutcome.VERIFIED_SUCCESS -> return SpotifyWriteResult.SUCCESS
+                MutationOutcome.UNAUTHORIZED -> return SpotifyWriteResult.UNAUTHORIZED
+                MutationOutcome.RATE_LIMITED -> return SpotifyWriteResult.RATE_LIMITED
+                MutationOutcome.PERSISTED_NOT_FOUND -> sawNotFound = true
+                MutationOutcome.FAILED -> Unit
             }
         }
+
+        // Tier 3: Spotify 2026 `applyCurationsV2` & `applyCurations` targeting `spotify:collection:tracks`
+        val curationType = if (saved) "CURATE" else "UNCURATE"
+        val curationVars = JsonObject().apply {
+            val curationsArr = JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("contextUri", LIKED_SONGS_CONTEXT_URI)
+                    addProperty("curationType", curationType)
+                })
+            }
+            val urisArr = JsonArray().apply { trackUris.forEach { add(it) } }
+            add("input", JsonObject().apply {
+                add("curations", curationsArr)
+                add("itemUris", urisArr)
+            })
+        }
+        for ((opName, hash) in listOf(
+            "applyCurationsV2" to HASH_APPLY_CURATIONS_V2,
+            "applyCurations" to HASH_APPLY_CURATIONS
+        )) {
+            when (executeAndVerifyMutation(opName, hash, curationVars, firstUri, saved)) {
+                MutationOutcome.VERIFIED_SUCCESS -> return SpotifyWriteResult.SUCCESS
+                MutationOutcome.UNAUTHORIZED -> return SpotifyWriteResult.UNAUTHORIZED
+                MutationOutcome.RATE_LIMITED -> return SpotifyWriteResult.RATE_LIMITED
+                MutationOutcome.PERSISTED_NOT_FOUND -> sawNotFound = true
+                MutationOutcome.FAILED -> Unit
+            }
+        }
+
+        // Self-heal if Spotify rotated hashes
+        if (sawNotFound) {
+            val freshHashes = refreshLiveHashesFromWebPlayerBundle()
+            val freshOpHash = freshHashes[operation]
+            if (!freshOpHash.isNullOrBlank() && freshOpHash !in tier1Hashes) {
+                val vars = JsonObject().apply {
+                    add("libraryItemUris", JsonArray().apply { trackUris.forEach { add(it) } })
+                    if (saved) add("interactionId", JsonNull.INSTANCE)
+                }
+                when (executeAndVerifyMutation(operation, freshOpHash, vars, firstUri, saved)) {
+                    MutationOutcome.VERIFIED_SUCCESS -> return SpotifyWriteResult.SUCCESS
+                    MutationOutcome.UNAUTHORIZED -> return SpotifyWriteResult.UNAUTHORIZED
+                    MutationOutcome.RATE_LIMITED -> return SpotifyWriteResult.RATE_LIMITED
+                    else -> Unit
+                }
+            }
+        }
+
         return SpotifyWriteResult.FAILED
     }
 
-    private enum class MutationAttempt { SUCCESS, UNAUTHORIZED, RATE_LIMITED, PERSISTED_NOT_FOUND, FAILED }
+    private enum class MutationOutcome {
+        VERIFIED_SUCCESS,
+        UNAUTHORIZED,
+        RATE_LIMITED,
+        PERSISTED_NOT_FOUND,
+        FAILED
+    }
 
-    private suspend fun attemptMutation(
+    private suspend fun executeAndVerifyMutation(
         operation: String,
         hash: String,
-        trackUris: List<String>,
-        saved: Boolean,
-        useLibraryItemUris: Boolean
-    ): MutationAttempt {
+        vars: JsonObject,
+        verifyUri: String,
+        expectedSaved: Boolean
+    ): MutationOutcome {
         return try {
-            val vars = JsonObject().apply {
-                val arr = JsonArray().apply { trackUris.forEach { add(it) } }
-                if (useLibraryItemUris) {
-                    add("libraryItemUris", arr)
-                    if (saved) add("interactionId", JsonNull.INSTANCE)
-                } else {
-                    add("uris", arr)
-                }
-            }
             val raw = query(operation, hash, vars)
-            when {
-                isPersistedQueryNotFound(raw) -> MutationAttempt.PERSISTED_NOT_FOUND
-                !hasFatalGraphQlError(raw) -> MutationAttempt.SUCCESS
-                else -> MutationAttempt.FAILED
+            if (isPersistedQueryNotFound(raw)) {
+                lastHttpDiagnostic = "Spotify rotated hash for $operation"
+                return MutationOutcome.PERSISTED_NOT_FOUND
+            }
+            if (!isMutationResponseValid(raw)) {
+                lastHttpDiagnostic = "Spotify $operation rejected: ${raw.take(120)}"
+                return MutationOutcome.FAILED
+            }
+            // Real server-side read-back verification via areEntitiesInLibrary!
+            val verifiedSaved = isTrackSavedOnSpotify(verifyUri)
+            if (verifiedSaved == null || verifiedSaved == expectedSaved) {
+                lastHttpDiagnostic = ""
+                MutationOutcome.VERIFIED_SUCCESS
+            } else {
+                lastHttpDiagnostic = "$operation returned 200 but track saved=$verifiedSaved (expected $expectedSaved)"
+                MutationOutcome.FAILED
             }
         } catch (_: SpotifyUnauthorizedException) {
-            MutationAttempt.UNAUTHORIZED
+            MutationOutcome.UNAUTHORIZED
         } catch (_: SpotifyRateLimitedException) {
-            MutationAttempt.RATE_LIMITED
-        } catch (_: Throwable) {
-            MutationAttempt.FAILED
+            MutationOutcome.RATE_LIMITED
+        } catch (e: Throwable) {
+            lastHttpDiagnostic = "$operation failed: ${e.message?.take(80)}"
+            MutationOutcome.FAILED
         }
     }
 

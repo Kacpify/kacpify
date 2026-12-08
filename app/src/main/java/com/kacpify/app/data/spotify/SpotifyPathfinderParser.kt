@@ -318,18 +318,42 @@ object SpotifyPathfinderParser {
         )
     }
 
+    fun parseSearchTrackUris(rawJson: String): List<String> {
+        return runCatching {
+            val out = LinkedHashSet<String>()
+            val regex = Regex("""spotify:track:[A-Za-z0-9]{15,30}""")
+            for (m in regex.findAll(rawJson)) {
+                out.add(m.value)
+            }
+            out.toList()
+        }.getOrDefault(emptyList())
+    }
+
     fun parseAnyPathfinderTracks(rawJson: String): List<Track> {
         parseLibraryTracksPage(rawJson)?.tracks?.takeIf { it.isNotEmpty() }?.let { return it }
         return runCatching {
             val root = JsonParser.parseString(rawJson)
             val found = LinkedHashMap<String, Track>()
-            // Fast path for Spotify's live assistedCurationSearch (`data.searchV2.tracksV2.items[].item`)
-            val searchTracks = root.asJsonObject.obj("data")?.obj("searchV2")?.obj("tracksV2")?.arr("items")
+            val rootObj = root.asJsonObject
+            // Fast path 1: Spotify's live `searchTracks` / `searchDesktop` (`data.searchV2.tracksV2.items[].item.data`)
+            val searchTracks = rootObj.obj("data")?.obj("searchV2")?.obj("tracksV2")?.arr("items")
             if (searchTracks != null) {
                 for (el in searchTracks) {
                     val item = el.asObjOrNull()?.obj("item") ?: continue
                     val data = item.obj("data") ?: item
                     val uri = data.str("uri") ?: item.str("uri") ?: item.str("_uri") ?: ""
+                    parsePathfinderTrackNode(uri, data)?.let { t ->
+                        found.putIfAbsent(t.spotifyId ?: t.id, t)
+                    }
+                }
+            }
+            // Fast path 2: `decorateContextTracks` (`data.tracks[]`)
+            val decorated = rootObj.obj("data")?.arr("tracks")
+            if (found.isEmpty() && decorated != null) {
+                for (el in decorated) {
+                    val obj = el.asObjOrNull() ?: continue
+                    val data = obj.obj("data") ?: obj
+                    val uri = data.str("uri") ?: obj.str("uri") ?: obj.str("_uri") ?: ""
                     parsePathfinderTrackNode(uri, data)?.let { t ->
                         found.putIfAbsent(t.spotifyId ?: t.id, t)
                     }

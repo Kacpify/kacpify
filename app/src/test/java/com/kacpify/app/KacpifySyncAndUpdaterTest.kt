@@ -288,4 +288,53 @@ class KacpifySyncAndUpdaterTest {
         assertEquals("Midnight City", tracks.first().title)
         assertEquals("M83", tracks.first().artist)
     }
+
+    @Test
+    fun reverseMatcher_stripsYtTopicAndVevoArtistSuffixes() {
+        val ytTrack = Track(
+            id = "ytTopicId01",
+            title = "FE!N (feat. Playboi Carti) [Official Audio]",
+            artist = "Travis Scott - Topic",
+            durationMs = 191_000L
+        )
+        val candidates = listOf(
+            Track(
+                id = "sp:42VsgItocQwOQC3XWZ8JNA",
+                title = "FE!N (feat. Playboi Carti)",
+                artist = "Travis Scott, Playboi Carti",
+                durationMs = 191_700L,
+                spotifyId = "42VsgItocQwOQC3XWZ8JNA"
+            )
+        )
+        val matched = YtMusicToSpotifyMatcher.pickBestSpotifyCandidate(ytTrack, candidates)
+        assertNotNull(matched)
+        assertEquals("42VsgItocQwOQC3XWZ8JNA", matched?.spotifyId)
+    }
+
+    @Test
+    fun pathfinderParser_extractsUrisAndDecoratedTracksCleanly() {
+        val bareUris = """{"data":{"searchV2":{"tracksV2":{"items":[{"item":{"data":{"uri":"spotify:track:42VsgItocQwOQC3XWZ8JNA"}}}]}}}}"""
+        val uris = com.kacpify.app.data.spotify.SpotifyPathfinderParser.parseSearchTrackUris(bareUris)
+        assertEquals(listOf("spotify:track:42VsgItocQwOQC3XWZ8JNA"), uris)
+
+        val decorated = """
+            {
+              "data": {
+                "tracks": [
+                  {
+                    "__typename": "Track",
+                    "uri": "spotify:track:42VsgItocQwOQC3XWZ8JNA",
+                    "name": "FE!N",
+                    "artists": { "items": [{ "uri": "spotify:artist:0Y5tJX1MQlPlqiwlOH1tJY", "profile": { "name": "Travis Scott" } }] },
+                    "albumOfTrack": { "uri": "spotify:album:18NOKLkZETa4sWwLMIm0UZ", "name": "UTOPIA" },
+                    "duration": { "totalMilliseconds": 191700 }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val tracks = com.kacpify.app.data.spotify.SpotifyPathfinderParser.parseAnyPathfinderTracks(decorated)
+        assertEquals(1, tracks.size)
+        assertEquals("42VsgItocQwOQC3XWZ8JNA", tracks.first().spotifyId)
+    }
 }

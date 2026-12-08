@@ -33,9 +33,11 @@ data class ToggleLikeOutcome(
             if (isLiked) "Liked \"$trackTitle\" on Kacpify & Spotify"
             else "Removed \"$trackTitle\" from Kacpify & Spotify"
         LikeSyncStatus.QUEUED_PENDING_SYNC ->
-            if (isLiked) "Liked \"$trackTitle\" — syncing to Spotify..."
-            else "Removed \"$trackTitle\" — syncing to Spotify..."
-        LikeSyncStatus.LOCAL_ONLY_NO_SPOTIFY_MATCH,
+            if (isLiked) "Liked locally — syncing \"$trackTitle\" to Spotify..."
+            else "Removed locally — syncing to Spotify..."
+        LikeSyncStatus.LOCAL_ONLY_NO_SPOTIFY_MATCH ->
+            if (isLiked) "Liked locally (no Spotify match for \"$trackTitle\")"
+            else "Removed \"$trackTitle\" from local Liked Songs"
         LikeSyncStatus.LOCAL_ONLY_LOGGED_OUT ->
             if (isLiked) "Added \"$trackTitle\" to Liked Songs"
             else "Removed \"$trackTitle\" from Liked Songs"
@@ -161,8 +163,10 @@ class SpotifySyncEngine(
         )
         dao.upsertPendingSpotifyLike(pending)
 
-        // 3. Push immediately to Spotify!
-        val pushStatus = pushSinglePendingItem(pending, originalTrack = track)
+        // 3. Push immediately to Spotify under syncMutex so concurrent Sync taps NEVER race!
+        val pushStatus = syncMutex.withLock {
+            pushSinglePendingItem(pending, originalTrack = track)
+        }
         ToggleLikeOutcome(isLiked = newLiked, status = pushStatus)
     }
 
@@ -221,6 +225,9 @@ class SpotifySyncEngine(
                     } else {
                         dao.markPendingSpotifyLikeRetried(item.trackId, System.currentTimeMillis())
                     }
+                    _state.value = _state.value.copy(
+                        lastDiagnostic = "No Spotify track match for \"${item.title}\" (${item.artist})"
+                    )
                     LikeSyncStatus.LOCAL_ONLY_NO_SPOTIFY_MATCH
                 }
             }
@@ -253,12 +260,17 @@ class SpotifySyncEngine(
                 dao.deletePendingSpotifyLikeBySpotifyId(spId)
                 // Force fingerprint refresh next poll since remote state changed
                 lastRemoteFingerprint = ""
+                _state.value = _state.value.copy(
+                    lastDiagnostic = if (item.targetLiked) "Synced like \"${item.title}\" to Spotify" else "Removed \"${item.title}\" from Spotify"
+                )
                 LikeSyncStatus.SYNCED_WITH_SPOTIFY
             }
             SpotifyWriteResult.UNAUTHORIZED,
             SpotifyWriteResult.RATE_LIMITED,
             SpotifyWriteResult.FAILED -> {
                 dao.markPendingSpotifyLikeRetried(item.trackId, System.currentTimeMillis())
+                val diag = pathfinder.lastHttpDiagnostic.ifBlank { "Write failed ($writeResult)" }
+                _state.value = _state.value.copy(lastError = diag, lastDiagnostic = "Pending sync: $diag")
                 LikeSyncStatus.QUEUED_PENDING_SYNC
             }
         }
